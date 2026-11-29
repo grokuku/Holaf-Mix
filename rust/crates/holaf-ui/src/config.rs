@@ -1138,9 +1138,10 @@ mod tests {
     }
 
     /// `ui_rust.midi_port` is the one new persisted key of the MIDI work: the
-    /// controller name must survive a save, an empty/null value must read as
-    /// "no controller", and the Python side (which copies the document) must not
-    /// lose it.
+    /// controller must survive a save, an empty/null value must read as "no
+    /// controller", and the Python side (which copies the document) must not lose
+    /// it.  What the *UI* puts in it is the port's identity, not the full ALSA name
+    /// (see `midi::port_identity`); this store only trims and preserves it.
     #[test]
     fn the_midi_port_name_is_persisted_under_ui_rust() {
         let dir = scratch("uirust-midi");
@@ -1161,7 +1162,7 @@ mod tests {
         assert_eq!(
             store.ui_rust_string("midi_port").as_deref(),
             Some("MIDI Mix:MIDI Mix MIDI 1 24:0"),
-            "the name is trimmed, it is matched against ALSA's exactly"
+            "the value is trimmed, and otherwise stored verbatim"
         );
         store.save_now(&strips, None).unwrap();
         let raw = config::load_config(&path).unwrap();

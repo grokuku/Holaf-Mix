@@ -20,8 +20,9 @@
 //!
 //! The **whole policy** is pure and always compiled: [`MidiMessage::parse`]
 //! (raw bytes → message), [`MidiMap`] (the lookup table), [`decode`] (message →
-//! [`UiAction`]), [`feedback`] (state → LED message), [`choose_port`] (which
-//! controller) and [`MidiRuntime`] (reconnection state machine).  The device I/O
+//! [`UiAction`]), [`feedback`] (state → LED message), [`port_identity`]/
+//! [`resolve_port`] (which of the announced ports is *our* controller) and
+//! [`MidiRuntime`] (reconnection state machine).  The device I/O
 //! is behind the `midi` feature (the `port` submodule), **on by default** because the MIDI Mix
 //! is the primary controller of this mixer: a machine without an ALSA sequencer
 //! still starts, and says why in the status notice.  `--no-default-features` drops
@@ -35,7 +36,7 @@
 //! LED feedback, and one thread that forwards messages through a channel.  Two
 //! limitations are documented there: a controller that only exposes a *combined*
 //! port needs both directions on the same client, and `midir` reports ports by
-//! name, so a controller re-plugged with a different name must be re-selected.
+//! name.
 //!
 //! ## Which port, and what happens when it goes away
 //!
@@ -45,6 +46,13 @@
 //! "controller unplugged → retry every 2 s → reconnect" behaviour is asserted in
 //! the unit tests instead of being hoped for on the user's desk.  The shell
 //! (`main.rs`) is the only place that touches a device.
+//!
+//! The name `midir` reports is **not** stable: ALSA appends the sequencer's client
+//! and port ids (`"MIDI Mix:MIDI Mix MIDI 1 24:0"`), which change at every reboot
+//! and every re-plug.  [`port_identity`] strips them, [`resolve_port`] is the one
+//! cascade that matches a wanted port against the live list (exact name, then
+//! identity, then a unique case-insensitive match), and the config stores the
+//! **identity** — which is why the controller survives a restart.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -535,15 +543,272 @@ pub fn button_feedback(
 }
 
 // ---------------------------------------------------------------------------
-// Port selection and reconnection — pure, always compiled
+// Port identity — the part of a port name that survives a reboot
 // ---------------------------------------------------------------------------
+
+/// A MIDI port name split into the part that is stable and the part that is not.
+///
+/// `midir`/ALSA announce a port as `<client>:<port> <client id>:<port id>`, for
+/// example `"MIDI Mix:MIDI Mix MIDI 1 24:0"` (the string `MidiVirtualSource` hands
+/// back as `alsa_name`).  The two numbers are handed out by the
+/// sequencer: they change at **every** reboot and at every re-plug, so a
+/// controller remembered under its full name is lost for good the first time the
+/// machine restarts — and the retry loop then re-opens, once every two seconds
+/// for ever, a name that can never come back.
+///
+/// The *identity* is the name with those ids stripped.  It is what the config
+/// stores and what the retry loop waits for; the ids are kept as a hint only (an
+/// exact name is still tried first, so the common case stays one comparison) and
+/// are **never compared**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortIdentity {
+    /// The name exactly as ALSA announces it (trimmed).
+    pub full: String,
+    /// [`Self::full`] without the trailing ` <client id>:<port id>`.
+    pub identity: String,
+    /// The ` <client id>:<port id>` suffix that was stripped, when there was one.
+    pub ids: Option<String>,
+}
+
+impl PortIdentity {
+    /// The same port, whatever ids the sequencer gave it this time?
+    pub fn same_port(&self, other: &str) -> bool {
+        self.identity == port_identity(other).identity
+    }
+
+    /// One line for a log, a status notice or `--midi-list`: the raw name, plus
+    /// the identity whenever the two differ.
+    pub fn describe(&self) -> String {
+        match &self.ids {
+            Some(ids) => format!(
+                "{:?} (identity {:?}, ALSA ids {ids})",
+                self.full, self.identity
+            ),
+            None => format!("{:?}", self.full),
+        }
+    }
+}
+
+/// Split a raw ALSA port name into a [`PortIdentity`] — pure, no ALSA call.
+///
+/// A trailing `<digits>:<digits>` token is the sequencer's client/port id and is
+/// extracted as a hint; the rest, trimmed, is the identity.  Everything that is
+/// not exactly that shape (`"24:"`, `"a:0"`, `"24:0:1"`, a name that is *only*
+/// ids, no suffix at all) leaves `identity == full`, so a hand-written config name
+/// or an odd driver naming is passed through untouched.
+///
+/// ```
+/// # use holaf_ui::midi::port_identity;
+/// let id = port_identity(" MIDI Mix:MIDI Mix MIDI 1 24:0 ");
+/// assert_eq!(id.identity, "MIDI Mix:MIDI Mix MIDI 1");
+/// assert_eq!(id.ids.as_deref(), Some("24:0"));
+/// ```
+pub fn port_identity(raw: &str) -> PortIdentity {
+    let full = raw.trim();
+    match trailing_alsa_ids(full) {
+        Some((identity, ids)) => PortIdentity {
+            full: full.to_string(),
+            identity: identity.to_string(),
+            ids: Some(ids.to_string()),
+        },
+        None => PortIdentity {
+            full: full.to_string(),
+            identity: full.to_string(),
+            ids: None,
+        },
+    }
+}
+
+/// `"MIDI Mix MIDI 1 24:0"` → `("MIDI Mix MIDI 1", "24:0")`; `None` when the
+/// last token is not `<digits>:<digits>` or when nothing would be left of the
+/// name.
+fn trailing_alsa_ids(name: &str) -> Option<(&str, &str)> {
+    let (rest, ids) = name.rsplit_once(' ')?;
+    let (client, port) = ids.split_once(':')?;
+    let numeric = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if !numeric(client) || !numeric(port) {
+        return None;
+    }
+    let rest = rest.trim_end();
+    if rest.is_empty() {
+        None
+    } else {
+        Some((rest, ids))
+    }
+}
+
+/// Why a wanted controller could not be resolved to a port to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortMiss {
+    /// No port resembles it: unplugged, or not visible yet.  The lookup is
+    /// repeated against the **current** list, so it comes back by itself.
+    Absent {
+        /// A port of the same ALSA client under another port name, when there is
+        /// one: what the message points the user at.
+        nearest: Option<String>,
+    },
+    /// Several ports are equally plausible.  Opening one of them would silently
+    /// drive the wrong controller, so nothing is opened until the user picks.
+    Ambiguous(Vec<String>),
+}
+
+impl PortMiss {
+    /// One honest sentence (status bar, log, open error): what was wanted, what
+    /// was found instead, and what the user can do about it.
+    pub fn reason(&self, wanted: &str) -> String {
+        let wanted = port_identity(wanted);
+        match self {
+            PortMiss::Ambiguous(candidates) => {
+                let listed: Vec<String> =
+                    candidates.iter().map(|name| format!("{name:?}")).collect();
+                // Two ports that share the wanted identity are the same box
+                // registered twice: saying so saves the user a useless dialog.
+                let same_controller = candidates.iter().all(|name| wanted.same_port(name));
+                format!(
+                    "{} ports match {} - pick one in the MIDI port menu: {}{}",
+                    candidates.len(),
+                    wanted.describe(),
+                    listed.join(", "),
+                    if same_controller {
+                        " (same controller, different ALSA client id)"
+                    } else {
+                        ""
+                    },
+                )
+            }
+            PortMiss::Absent {
+                nearest: Some(nearest),
+            } => format!(
+                "no MIDI input named {}; found {} - same ALSA client, different port name",
+                wanted.describe(),
+                port_identity(nearest).describe(),
+            ),
+            PortMiss::Absent { nearest: None } => format!(
+                "no MIDI input named {} - plug the controller in (the port list is read again \
+                 every {} s)",
+                wanted.describe(),
+                RETRY_INTERVAL.as_secs(),
+            ),
+        }
+    }
+}
+
+/// Resolve `wanted` against the ports the system offers **right now**.
+pub fn resolve_port(names: &[String], wanted: &str) -> Result<String, PortMiss> {
+    resolve_index(names, wanted).map(|index| names[index].clone())
+}
+
+/// [`resolve_port`], as an index into `names` — `MidiPort::open` needs the
+/// `midir` port object at that position, and must not run a second, possibly
+/// different, search of its own.
+///
+/// This is **the** comparison rule of the whole MIDI port code: [`choose_port`],
+/// [`MidiRuntime::attempt`] and `MidiPort::open` all go through it, so the list
+/// the picker shows, the identity the config stores and the port the retry loop
+/// waits for can never drift apart.  The cascade:
+///
+/// 1. the **exact** name — nothing moved: one comparison, no guessing;
+/// 2. the same **identity** — the ALSA client id changed (reboot, or the
+///    controller was unplugged and plugged back);
+/// 3. a case-insensitive **substring** match on the identity (a firmware that now
+///    says `MIDI 1 (1)`…) — **only if it designates exactly one port**;
+/// 4. several candidates → [`PortMiss::Ambiguous`], never the first one silently
+///    (grabbing a random synth would be worse than letting the user pick);
+/// 5. nothing → [`PortMiss::Absent`], and the caller keeps waiting.
+pub fn resolve_index(names: &[String], wanted: &str) -> Result<usize, PortMiss> {
+    let wanted = port_identity(wanted);
+    if wanted.full.is_empty() {
+        return Err(PortMiss::Absent { nearest: None });
+    }
+    // 1. Exact: the common case (nothing was re-plugged since the last save).
+    if let Some(index) = names
+        .iter()
+        .position(|name| port_identity(name).full == wanted.full)
+    {
+        return Ok(index);
+    }
+    // 2. Same identity: the controller came back under another client id.
+    let same: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            let other = port_identity(name);
+            !other.identity.is_empty() && other.identity == wanted.identity
+        })
+        .map(|(index, _)| index)
+        .collect();
+    match same.len() {
+        1 => return Ok(same[0]),
+        0 => {}
+        _ => return Err(PortMiss::Ambiguous(pick(names, &same))),
+    }
+    // 3. Loose, and only when it designates exactly one port.
+    let lower = wanted.identity.to_lowercase();
+    let loose: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            let other = port_identity(name).identity.to_lowercase();
+            !other.is_empty() && other.contains(&lower)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    match loose.len() {
+        1 => Ok(loose[0]),
+        0 => Err(PortMiss::Absent {
+            nearest: nearest_port(names, &wanted.identity),
+        }),
+        _ => Err(PortMiss::Ambiguous(pick(names, &loose))),
+    }
+}
+
+fn pick(names: &[String], indices: &[usize]) -> Vec<String> {
+    indices.iter().map(|&index| names[index].clone()).collect()
+}
+
+/// A port of the same ALSA **client** under another port name (`MIDI Mix:MIDI Mix
+/// MIDI 2` when `MIDI Mix:MIDI Mix MIDI 1` is wanted): the one hint worth printing
+/// when nothing matches at all, because it tells a user whose controller has two
+/// ports which one they selected.
+fn nearest_port(names: &[String], wanted_identity: &str) -> Option<String> {
+    fn client(identity: &str) -> String {
+        identity
+            .split(':')
+            .next()
+            .unwrap_or(identity)
+            .trim()
+            .to_lowercase()
+    }
+    let wanted = client(wanted_identity);
+    if wanted.is_empty() {
+        return None;
+    }
+    names
+        .iter()
+        .find(|name| {
+            let other = port_identity(name);
+            !other.identity.is_empty() && client(&other.identity) == wanted
+        })
+        .cloned()
+}
+
+/// Is this **exact** port (client id included) in the list?
+///
+/// Deliberately exact, unlike [`resolve_port`]: the open connection is bound to
+/// one ALSA client, so a controller re-announced under a new client id means the
+/// connection is dead and has to be re-opened — which is what [`resolve_port`]
+/// then does, two seconds later, with the new name.
+pub fn port_present(names: &[String], full: &str) -> bool {
+    let wanted = port_identity(full);
+    names.iter().any(|name| port_identity(name).full == wanted.full)
+}
 
 /// Pick the port to listen to out of the ones the system offers.
 ///
-/// * `configured` set → that name **if it is currently present**, else nothing
-///   (a configured controller that is unplugged must not be silently replaced by
-///   another device: the retry loop keeps its name and reconnects when it comes
-///   back);
+/// * `configured` set → that controller **if it is currently present**, resolved
+///   by [`resolve_port`] (so the ALSA client id may have changed since it was
+///   stored), else nothing — a configured controller that is unplugged must not be
+///   silently replaced by another device, and the retry loop keeps looking for it;
 /// * `configured` unset → the AKAI MIDI Mix (or anything named `… mix …`),
 ///   then the only port if the system has exactly one, else nothing (grabbing an
 ///   arbitrary synth would be worse than letting the user pick).
@@ -553,7 +818,7 @@ pub fn button_feedback(
 /// reproduced — with two ports that silently picks the wrong one.
 pub fn choose_port(names: &[String], configured: Option<&str>) -> Option<String> {
     match configured {
-        Some(name) => names.iter().find(|port| *port == name).cloned(),
+        Some(wanted) => resolve_port(names, wanted).ok(),
         None => {
             let lower: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
             names
@@ -589,42 +854,81 @@ pub enum PortState {
 /// no sleeping:
 ///
 /// ```ignore
-/// let mut runtime = MidiRuntime::new(Some("MIDI Mix MIDI 1".into()));
-/// assert_eq!(runtime.attempt(t0), Some("MIDI Mix MIDI 1".into())); // first try
-/// runtime.on_failed("no such port");
-/// assert_eq!(runtime.attempt(t0 + Duration::from_millis(500)), None); // too soon
-/// assert!(runtime.attempt(t0 + RETRY_INTERVAL).is_some());           // retried
+/// let ports = vec!["MIDI Mix:MIDI Mix MIDI 1 28:0".to_string()]; // re-plugged
+/// let mut runtime = MidiRuntime::new(Some("MIDI Mix:MIDI Mix MIDI 1 24:0".into()));
+/// assert_eq!(runtime.attempt(&ports, t0), PortAttempt::Open(ports[0].clone()));
+/// runtime.on_failed("busy");
+/// assert_eq!(runtime.attempt(&ports, t0 + Duration::from_millis(500)), PortAttempt::Nothing);
+/// assert!(matches!(runtime.attempt(&ports, t0 + RETRY_INTERVAL), PortAttempt::Open(_)));
 /// ```
+///
+/// What it keeps is the **identity** of the controller ([`PortIdentity`]), never
+/// the full ALSA name: that is what makes the retry meaningful, because the name
+/// with the client id in it is the one thing that cannot come back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MidiRuntime {
-    desired: Option<String>,
+    desired: Option<PortIdentity>,
     state: PortState,
     last_attempt: Option<Instant>,
+    /// The full ALSA name the last resolution produced (what is open now).
+    resolved: Option<String>,
+    /// Why the last resolution designated nothing.
+    miss: Option<PortMiss>,
 }
 
 impl MidiRuntime {
     pub fn new(desired: Option<String>) -> Self {
         Self {
-            desired,
-            state: PortState::Closed,
-            last_attempt: None,
+            desired: Self::wanted(desired),
+            ..Self::default()
         }
     }
 
+    /// The configured name as an identity (`None` for "MIDI off").
+    fn wanted(desired: Option<String>) -> Option<PortIdentity> {
+        desired
+            .map(|name| port_identity(&name))
+            .filter(|identity| !identity.identity.is_empty())
+    }
+
     /// The port the user (or the auto-selection) wants, `None` = MIDI off.
+    ///
+    /// This is the string that was asked for, full name **or** identity.
     pub fn desired(&self) -> Option<&str> {
-        self.desired.as_deref()
+        self.desired.as_ref().map(|wanted| wanted.full.as_str())
+    }
+
+    /// The stable part of [`Self::desired`] — what the status notice names, and
+    /// what the config stores.
+    pub fn desired_identity(&self) -> Option<&str> {
+        self.desired.as_ref().map(|wanted| wanted.identity.as_str())
     }
 
     /// Ask for another port (or none).  Returns `true` when that is a change, so
     /// the caller can drop the open connection and log it once.
+    ///
+    /// Compared by **identity**: re-selecting the same controller whose ALSA
+    /// client id happens to have changed is not a change.
     pub fn set_desired(&mut self, desired: Option<String>) -> bool {
-        if self.desired == desired {
+        let wanted = Self::wanted(desired);
+        let same = match (&self.desired, &wanted) {
+            (None, None) => true,
+            (Some(current), Some(next)) => current.same_port(&next.full),
+            _ => false,
+        };
+        if same {
+            // Same controller, maybe announced under a new client id: keep the
+            // connection, only refresh the hint.
+            if wanted.is_some() {
+                self.desired = wanted;
+            }
             return false;
         }
-        self.desired = desired;
+        self.desired = wanted;
         self.state = PortState::Closed;
         self.last_attempt = None;
+        self.resolved = None;
+        self.miss = None;
         true
     }
 
@@ -650,37 +954,70 @@ impl MidiRuntime {
         }
     }
 
-    /// The port to (re)try now, if one is due.  Records the attempt so the next
-    /// call waits [`RETRY_INTERVAL`].
-    pub fn attempt(&mut self, now: Instant) -> Option<String> {
-        let name = self.desired.clone()?;
+    /// The full ALSA name that was opened (current client id included).
+    pub fn resolved(&self) -> Option<&str> {
+        self.resolved.as_deref()
+    }
+
+    /// Resolve the wanted controller against the **list as it is now**, and say
+    /// what the shell must do.  Records the attempt so the next call waits
+    /// [`RETRY_INTERVAL`].
+    ///
+    /// Resolution happens against the live list — not once at startup — which is
+    /// the whole fix: a controller that comes back under another ALSA client id is
+    /// found again, and an explicit choice that points at a name which no longer
+    /// exists is retried as a *lookup*, never as a doomed `open`.
+    pub fn attempt(&mut self, ports: &[String], now: Instant) -> PortAttempt {
+        let Some(wanted) = self.desired.clone() else {
+            return PortAttempt::Nothing;
+        };
         if self.is_open() {
-            return None;
+            return PortAttempt::Nothing;
         }
         if let Some(previous) = self.last_attempt {
             if now.saturating_duration_since(previous) < RETRY_INTERVAL {
-                return None;
+                return PortAttempt::Nothing;
             }
         }
         self.last_attempt = Some(now);
-        Some(name)
+        match resolve_port(ports, &wanted.full) {
+            Ok(name) => {
+                self.resolved = Some(name.clone());
+                self.miss = None;
+                PortAttempt::Open(name)
+            }
+            Err(miss) => {
+                self.resolved = None;
+                self.miss = Some(miss.clone());
+                PortAttempt::Missed(miss)
+            }
+        }
     }
 
     /// The port opened: the controller answers.
     pub fn on_opened(&mut self, name: &str) {
-        if self.desired.as_deref() == Some(name) {
+        let wanted = self
+            .desired
+            .as_ref()
+            .is_some_and(|wanted| wanted.same_port(name));
+        let resolved = self.resolved.as_deref() == Some(name.trim());
+        if wanted || resolved {
+            self.resolved = Some(name.trim().to_string());
+            self.miss = None;
             self.state = PortState::Open;
         }
     }
 
     /// The attempt failed (the port vanished between the probe and the open).
     pub fn on_failed(&mut self, reason: impl Into<String>) {
+        self.miss = None;
         self.state = PortState::Failed(reason.into());
     }
 
     /// The open port went away (unplugged): back to the retry loop, without
     /// forgetting which controller we are waiting for.
     pub fn on_lost(&mut self, reason: impl Into<String>) {
+        self.resolved = None;
         if self.desired.is_some() {
             self.state = PortState::Failed(reason.into());
         } else {
@@ -689,17 +1026,68 @@ impl MidiRuntime {
     }
 
     /// What the status notice should say about the controller.
+    ///
+    /// Three cases, and they are not interchangeable:
+    ///
+    /// * **absent** — the controller is not plugged in; the lookup is repeated
+    ///   against the live list, so it *will* come back by itself;
+    /// * **ambiguous** — several ports answer to that identity; no amount of
+    ///   retrying can decide, the user must pick one.
+    /// * **failed** — the port was there and refused to open (ALSA error).
+    ///
+    /// Only the first and the last promise a retry, because only they can be
+    /// satisfied without the user (the old line said "retrying every 2 s" even
+    /// when it re-opened a name that could not exist any more).
     pub fn status_line(&self) -> Option<String> {
-        match (&self.state, self.desired.as_deref()) {
-            (PortState::Open, Some(name)) => Some(format!("MIDI: {name}")),
-            (PortState::Failed(reason), Some(name)) => Some(format!(
-                "MIDI: {name} unavailable ({reason}) - retrying every {} s",
-                RETRY_INTERVAL.as_secs()
+        let Some(wanted) = self.desired.as_ref() else {
+            return match &self.state {
+                PortState::Failed(reason) => Some(format!("MIDI: {reason}")),
+                _ => None,
+            };
+        };
+        match (&self.state, &self.miss) {
+            (PortState::Open, _) => Some(format!(
+                "MIDI: {}",
+                self.resolved.as_deref().unwrap_or(wanted.full.as_str())
             )),
-            (PortState::Failed(reason), None) => Some(format!("MIDI: {reason}")),
-            _ => None,
+            (_, Some(PortMiss::Ambiguous(candidates))) => Some(format!(
+                "MIDI: {} ports match {:?} - pick one in the MIDI port menu",
+                candidates.len(),
+                wanted.identity
+            )),
+            (_, Some(PortMiss::Absent { nearest })) => Some(match nearest {
+                Some(nearest) => format!(
+                    "MIDI: {:?} absent - found {:?} instead (same ALSA client, different port \
+                     name)",
+                    wanted.identity,
+                    port_identity(nearest).identity
+                ),
+                None => format!(
+                    "MIDI: {:?} absent - plug the controller in (looking for it every {} s)",
+                    wanted.identity,
+                    RETRY_INTERVAL.as_secs()
+                ),
+            }),
+            (PortState::Failed(reason), _) => Some(format!(
+                "MIDI: {:?} unavailable ({reason}) - retrying",
+                wanted.identity
+            )),
+            (PortState::Closed, _) => None,
         }
     }
+}
+
+/// What [`MidiRuntime::attempt`] decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortAttempt {
+    /// Open this port now — the full ALSA name, current client id included.
+    Open(String),
+    /// Nothing to do: MIDI is off, the port is already open, or the retry floor
+    /// ([`RETRY_INTERVAL`]) has not elapsed yet.
+    Nothing,
+    /// Nothing can be opened: the controller is not in the list, or too many ports
+    /// answer to its identity.  [`PortMiss`] says which, and what to tell the user.
+    Missed(PortMiss),
 }
 
 // ---------------------------------------------------------------------------
@@ -719,8 +1107,10 @@ mod port {
     //! * a controller that only exposes a combined port is opened twice (input
     //!   and output on the same name) — `midir` supports it, but two clients on
     //!   one ALSA raw port depend on the driver;
-    //! * ports are matched **by name**: a controller re-plugged under another
-    //!   name must be re-selected (the UI lists the names it sees);
+    //! * ports are matched by **name**: the sequencer's client id is stripped
+    //!   ([`port_identity`](super::port_identity)) so a reboot or a re-plug is
+    //!   survived, but a box that renames itself beyond that must be re-selected
+    //!   (the UI lists the names it sees);
     //! * no hot-plug watch: the port list is read when the UI asks (the app
     //!   re-opens on demand), because `midir` cannot notify a closed port.
 
@@ -785,6 +1175,11 @@ mod port {
         }
 
         /// Both directions in one query (what `--midi-list` prints).
+        ///
+        /// `midir` has no client that lists **both** directions (`MidiInput` and
+        /// `MidiOutput` each open their own ALSA client), so this is two
+        /// short-lived clients per call — which is why the shell only calls it
+        /// every [`RETRY_INTERVAL`](super::RETRY_INTERVAL) and never per frame.
         pub fn ports() -> Result<Ports, String> {
             let input = midir::MidiInput::new("holaf-mix-query-in")
                 .map_err(|err| describe_alsa_error(&err.to_string()))?;
@@ -804,15 +1199,19 @@ mod port {
         }
 
         /// Open `name` for input and output and start forwarding.
-        ///
-        /// The callback runs on `midir`'s own thread; it only pushes into a
-        /// channel, so no lock is taken on the audio/UI path.
         pub fn open(name: &str) -> Result<Self, String> {
             Self::open_with_wake(name, None)
         }
 
         /// [`Self::open`], plus a `wake` — usually the `egui::Context` of the
         /// window.
+        ///
+        /// `name` may be the full ALSA name (`"… 24:0"`) **or** an identity
+        /// (`"MIDI Mix:MIDI Mix MIDI 1"`): it is resolved against what the system
+        /// announces right now by [`resolve_index`](super::resolve_index), the same
+        /// cascade the retry loop and the picker use, so a controller that came back
+        /// under another client id still opens — and nothing here repeats that
+        /// search with a comparison of its own.
         ///
         /// The reader thread calls `wake.request_repaint()` as soon as a message
         /// arrives, so the UI paints **at the speed of the controller** instead of
@@ -821,19 +1220,38 @@ mod port {
         /// steps; without it a knob sweep is only *seen* 25 times a second.
         /// `Context` is `Send + Sync + Clone`, and `request_repaint` only sets a
         /// flag in winit, so this is safe from `midir`'s thread.
+        ///
+        /// The callback runs on `midir`'s own thread; it only pushes into a
+        /// channel, so no lock is taken on the audio/UI path.
         pub fn open_with_wake(name: &str, wake: Option<egui::Context>) -> Result<Self, String> {
             let input = midir::MidiInput::new("holaf-mix-in")
                 .map_err(|err| describe_alsa_error(&err.to_string()))?;
             let output = midir::MidiOutput::new("holaf-mix-out").map_err(|err| err.to_string())?;
-            let input_port = input
-                .ports()
+            // Resolve through the *same* cascade as the retry loop: an identity, or a
+            // name whose client id has changed, both lead to the port announced
+            // today.  `unwrap_or_default` keeps the names aligned with the handles
+            // (an unreadable name simply matches nothing).
+            let in_ports = input.ports();
+            let in_names: Vec<String> = in_ports
+                .iter()
+                .map(|port| input.port_name(port).unwrap_or_default())
+                .collect();
+            let index = super::resolve_index(&in_names, name).map_err(|miss| miss.reason(name))?;
+            let full = in_names[index].clone();
+            let input_port = in_ports
                 .into_iter()
-                .find(|port| input.port_name(port).ok().as_deref() == Some(name))
-                .ok_or_else(|| format!("no MIDI input named {name:?}"))?;
-            let output_port = output
-                .ports()
-                .into_iter()
-                .find(|port| output.port_name(port).ok().as_deref() == Some(name));
+                .nth(index)
+                .expect("the index was resolved against this very list");
+            // The LED side is optional (a controller may be input-only): resolved
+            // loosely, and dropped silently when the box has no output.
+            let out_ports = output.ports();
+            let out_names: Vec<String> = out_ports
+                .iter()
+                .map(|port| output.port_name(port).unwrap_or_default())
+                .collect();
+            let output_port = super::resolve_index(&out_names, &full)
+                .ok()
+                .and_then(|index| out_ports.into_iter().nth(index));
 
             let (events_tx, events) = mpsc::channel();
             let (outbox, outbox_rx) = mpsc::channel::<Vec<u8>>();
@@ -881,11 +1299,13 @@ mod port {
                 })
                 .expect("the MIDI output thread must start");
 
-            let _ = events_tx.send(MidiEvent::Opened(name.to_string()));
+            // `full`, not `name`: what was opened is the port announced today, and
+            // that is what the shell compares against the port list.
+            let _ = events_tx.send(MidiEvent::Opened(full.clone()));
             Ok(Self {
                 events,
                 outbox,
-                name: name.to_string(),
+                name: full,
                 connection: Some(connection),
                 output: None,
                 events_tx,
@@ -1502,16 +1922,24 @@ mod tests {
             "MIDI Mix:MIDI Mix MIDI 1 24:0".to_string(),
             "Some Synth:Synth MIDI 1 28:0".to_string(),
         ];
-        // A configured port wins, and is matched exactly (no fuzzy matching: the
-        // stored name is what the ALSA client announces).
+        // A configured port wins, and is matched exactly when nothing moved.
         assert_eq!(
             choose_port(&midimix, Some("Some Synth:Synth MIDI 1 28:0")),
             Some("Some Synth:Synth MIDI 1 28:0".to_string())
         );
+        assert_eq!(
+            choose_port(&midimix, Some("MIDI Mix:MIDI Mix MIDI 1 24:0")),
+            Some("MIDI Mix:MIDI Mix MIDI 1 24:0".to_string())
+        );
+        // …and by identity when the ALSA client id changed (a reboot): the same
+        // box, a different `24:0`.
+        assert_eq!(
+            choose_port(&midimix, Some("MIDI Mix:MIDI Mix MIDI 1 28:0")),
+            Some("MIDI Mix:MIDI Mix MIDI 1 24:0".to_string())
+        );
         // A configured port that is *absent* yields nothing: an unplugged
         // controller must not be replaced by another device behind the user's
-        // back (the runtime keeps retrying this name).
-        assert_eq!(choose_port(&midimix, Some("MIDI Mix:MIDI Mix MIDI 1 24:0")), Some("MIDI Mix:MIDI Mix MIDI 1 24:0".to_string()));
+        // back (the runtime keeps looking for its identity).
         assert_eq!(choose_port(&midimix, Some("Gone:Whatever 99:0")), None);
         // Nothing configured: the MIDI Mix is picked, like the Qt `"mix" in name`
         // rule.
@@ -1544,15 +1972,166 @@ mod tests {
         assert_eq!(choose_port(&names, None), Some("akai midi mix:port 2".to_string()));
     }
 
+    /// The identity is the one thing about a port name a reboot does not change.
+    #[test]
+    fn a_port_name_is_split_into_the_part_that_survives_a_reboot() {
+        let id = port_identity("MIDI Mix:MIDI Mix MIDI 1 24:0");
+        assert_eq!(id.full, "MIDI Mix:MIDI Mix MIDI 1 24:0");
+        assert_eq!(id.identity, "MIDI Mix:MIDI Mix MIDI 1");
+        assert_eq!(id.ids.as_deref(), Some("24:0"));
+        assert_eq!(
+            id.describe(),
+            "\"MIDI Mix:MIDI Mix MIDI 1 24:0\" (identity \"MIDI Mix:MIDI Mix MIDI 1\", \
+             ALSA ids 24:0)"
+        );
+        // Whitespace is never part of a name, and only the ids are stripped.
+        let padded = port_identity("  MIDI Mix:MIDI Mix MIDI 1  28:15  ");
+        assert_eq!(padded.full, "MIDI Mix:MIDI Mix MIDI 1  28:15");
+        assert_eq!(padded.identity, "MIDI Mix:MIDI Mix MIDI 1");
+        // No suffix at all: the identity *is* the name.
+        let bare = port_identity("Keystation 49 MIDI 1");
+        assert_eq!(bare.identity, bare.full);
+        assert_eq!(bare.ids, None);
+        assert_eq!(bare.describe(), "\"Keystation 49 MIDI 1\"");
+        // Anything that is not exactly `<digits>:<digits>` is part of the name.
+        for raw in [
+            "MIDI 24:",
+            "MIDI a:0",
+            "MIDI 24:0:1",
+            "MIDI 24 : 0",
+            "MIDI -1:0",
+            "24:0",
+            "",
+        ] {
+            let id = port_identity(raw);
+            assert_eq!(id.identity, raw, "{raw:?}");
+            assert_eq!(id.ids, None, "{raw:?}");
+        }
+    }
+
+    /// The bug this whole cascade exists for: the config holds `24:0`, the box
+    /// comes back as `28:0`, and an exact comparison leaves the controller mute for
+    /// ever.
+    #[test]
+    fn the_same_controller_is_recognised_after_its_alsa_client_changed() {
+        let stored = "MIDI Mix:MIDI Mix MIDI 1 24:0";
+        let ports = vec![
+            "Midi Through:Midi Through Port-0 14:0".to_string(),
+            "MIDI Mix:MIDI Mix MIDI 1 28:0".to_string(),
+        ];
+        assert!(
+            !ports.iter().any(|port| port == stored),
+            "the old exact comparison is exactly what failed"
+        );
+        assert_eq!(resolve_port(&ports, stored).unwrap(), ports[1]);
+        // The identity the config now stores resolves the same port.
+        assert_eq!(
+            resolve_port(&ports, "MIDI Mix:MIDI Mix MIDI 1").unwrap(),
+            ports[1]
+        );
+        // …and the picker's own entry point goes through the same rule.
+        assert_eq!(choose_port(&ports, Some(stored)), Some(ports[1].clone()));
+        // A fresh name (no ids at all, as a virtual port may be) also matches by
+        // identity.
+        let fresh = vec!["Keystation 49 MIDI 1 20:0".to_string()];
+        assert_eq!(resolve_port(&fresh, "Keystation 49 MIDI 1").unwrap(), fresh[0]);
+    }
+
+    #[test]
+    fn a_port_that_is_really_gone_still_yields_nothing() {
+        let ports = vec![
+            "Midi Through:Midi Through Port-0 14:0".to_string(),
+            "Keystation 49 MIDI 1 20:0".to_string(),
+        ];
+        let miss = resolve_port(&ports, "MIDI Mix:MIDI Mix MIDI 1 24:0").unwrap_err();
+        assert_eq!(miss, PortMiss::Absent { nearest: None });
+        assert_eq!(choose_port(&ports, Some("MIDI Mix:MIDI Mix MIDI 1 24:0")), None);
+        // The message names the wanted port *and* what it would have accepted.
+        let reason = miss.reason("MIDI Mix:MIDI Mix MIDI 1 24:0");
+        assert!(reason.contains("MIDI Mix:MIDI Mix MIDI 1"), "{reason}");
+        assert!(reason.contains("plug the controller in"), "{reason}");
+
+        // The same ALSA client under another port name is *proposed*, not opened:
+        // the user may simply have picked `MIDI 2` of the same box.
+        let other_port = vec!["MIDI Mix:MIDI Mix MIDI 2 28:0".to_string()];
+        let miss = resolve_port(&other_port, "MIDI Mix:MIDI Mix MIDI 1 24:0").unwrap_err();
+        assert_eq!(
+            miss,
+            PortMiss::Absent {
+                nearest: Some(other_port[0].clone())
+            }
+        );
+        let reason = miss.reason("MIDI Mix:MIDI Mix MIDI 1 24:0");
+        assert!(reason.contains("28:0"), "{reason}");
+        assert!(reason.contains("same ALSA client"), "{reason}");
+    }
+
+    #[test]
+    fn two_candidates_with_the_same_identity_are_ambiguous() {
+        // Two keyboards of the same model (or one box registered twice): no rule
+        // can tell which one the user meant.
+        let ports = vec![
+            "Keystation:Keystation 49 MIDI 1 20:0".to_string(),
+            "Keystation:Keystation 49 MIDI 1 24:0".to_string(),
+        ];
+        let miss = resolve_port(&ports, "Keystation:Keystation 49 MIDI 1 28:0").unwrap_err();
+        assert_eq!(miss, PortMiss::Ambiguous(ports.clone()));
+        // Never the first one silently — the mix has no idea which faders moved.
+        assert_eq!(choose_port(&ports, Some("Keystation:Keystation 49 MIDI 1")), None);
+        let reason = miss.reason("Keystation:Keystation 49 MIDI 1 28:0");
+        assert!(reason.contains("2 ports match"), "{reason}");
+        assert!(reason.contains("same controller"), "{reason}");
+        // The loose (case-insensitive) step is exclusive too.
+        let renamed = vec![
+            "Keystation 49 MIDI 1 (1) 20:0".to_string(),
+            "Keystation 49 MIDI 1 (2) 21:0".to_string(),
+        ];
+        assert!(matches!(
+            resolve_port(&renamed, "Keystation 49 MIDI 1 24:0"),
+            Err(PortMiss::Ambiguous(candidates)) if candidates.len() == 2
+        ));
+    }
+
+    #[test]
+    fn a_renamed_port_with_a_suffix_still_matches() {
+        // A firmware that appends `(1)`/`(2)` when the box has several modes: the
+        // identity is a prefix of the announced name, so it matches while it is the
+        // only candidate.
+        let ports = vec!["MIDI Mix:MIDI Mix MIDI 1 (1) 28:0".to_string()];
+        assert_eq!(
+            resolve_port(&ports, "MIDI Mix:MIDI Mix MIDI 1 24:0").unwrap(),
+            ports[0]
+        );
+        // Case is not a controller's business either.
+        let lower = vec!["akai midi mix:port 2 30:0".to_string()];
+        assert_eq!(
+            resolve_port(&lower, "AKAI MIDI MIX:Port 2 24:0").unwrap(),
+            lower[0]
+        );
+    }
+
     #[test]
     fn an_absent_controller_is_retried_every_two_seconds() {
         let start = Instant::now();
-        let mut runtime = MidiRuntime::new(Some("MIDI Mix:MIDI Mix MIDI 1 24:0".to_string()));
+        let name = "MIDI Mix:MIDI Mix MIDI 1 24:0".to_string();
+        let ports = vec![name.clone()];
+        let mut runtime = MidiRuntime::new(Some(name.clone()));
         assert_eq!(runtime.state(), &PortState::Closed);
-        // First attempt: immediately due.
+        assert_eq!(runtime.desired_identity(), Some("MIDI Mix:MIDI Mix MIDI 1"));
+        // First attempt: immediately due, and it says why nothing was opened.
         assert_eq!(
-            runtime.attempt(start),
-            Some("MIDI Mix:MIDI Mix MIDI 1 24:0".to_string())
+            runtime.attempt(&[], start),
+            PortAttempt::Missed(PortMiss::Absent { nearest: None })
+        );
+        // Not due again before the interval…
+        assert_eq!(
+            runtime.attempt(&[], start + Duration::from_millis(1999)),
+            PortAttempt::Nothing
+        );
+        // …and due exactly at the interval (2 s, the documented retry).
+        assert_eq!(
+            runtime.attempt(&ports, start + RETRY_INTERVAL),
+            PortAttempt::Open(name.clone())
         );
         runtime.on_failed("no such port");
         assert_eq!(
@@ -1560,31 +2139,76 @@ mod tests {
             Some("no such port"),
             "the reason is what the status notice shows"
         );
-        // Not due again before the interval…
-        assert_eq!(runtime.attempt(start + Duration::from_millis(1999)), None);
-        // …and due exactly at the interval (2 s, the documented retry).
+        // A failed open is retried too (the device may still be settling).
         assert_eq!(
-            runtime.attempt(start + RETRY_INTERVAL),
-            Some("MIDI Mix:MIDI Mix MIDI 1 24:0".to_string())
+            runtime.attempt(&ports, start + RETRY_INTERVAL * 2),
+            PortAttempt::Open(name.clone())
         );
         // Reconnecting: the port answers again.
-        runtime.on_opened("MIDI Mix:MIDI Mix MIDI 1 24:0");
+        runtime.on_opened(&name);
         assert!(runtime.is_open());
         assert_eq!(runtime.state(), &PortState::Open);
         // An open port is not re-opened every frame.
-        assert_eq!(runtime.attempt(start + RETRY_INTERVAL * 10), None);
+        assert_eq!(
+            runtime.attempt(&ports, start + RETRY_INTERVAL * 10),
+            PortAttempt::Nothing
+        );
         // Unplugged: back in the retry loop, same controller.
         runtime.on_lost("port closed");
         assert!(!runtime.is_open());
-        assert_eq!(runtime.desired(), Some("MIDI Mix:MIDI Mix MIDI 1 24:0"));
-        assert!(runtime.attempt(start + RETRY_INTERVAL * 11).is_some());
+        assert_eq!(runtime.desired(), Some(name.as_str()));
+        assert_eq!(
+            runtime.attempt(&ports, start + RETRY_INTERVAL * 11),
+            PortAttempt::Open(name.clone())
+        );
+    }
+
+    /// The end-to-end of the bug report: a controller unplugged while the app runs,
+    /// plugged back in under another ALSA client id.
+    #[test]
+    fn an_identity_survives_a_replug_in_the_runtime() {
+        let start = Instant::now();
+        let mut runtime = MidiRuntime::new(Some("MIDI Mix:MIDI Mix MIDI 1 24:0".to_string()));
+        // Unplugged (an empty list is what the probe sees at boot when
+        // `/dev/snd/seq` is not ready yet, or after the box was pulled out).
+        assert!(matches!(
+            runtime.attempt(&[], start),
+            PortAttempt::Missed(PortMiss::Absent { .. })
+        ));
+        assert!(!runtime.is_open());
+        let line = runtime.status_line().expect("the status says what is missing");
+        assert!(line.contains("MIDI Mix:MIDI Mix MIDI 1"), "{line}");
+        assert!(!line.contains("unavailable"), "nothing failed: {line}");
+        // The retry floor still applies (no lookup every frame).
+        assert_eq!(
+            runtime.attempt(&[], start + Duration::from_millis(500)),
+            PortAttempt::Nothing
+        );
+        // Plugged back in, with a **new** client id: this is what used to be
+        // impossible (the runtime retried the dead `24:0` for ever).
+        let ports = vec!["MIDI Mix:MIDI Mix MIDI 1 28:0".to_string()];
+        assert_eq!(
+            runtime.attempt(&ports, start + RETRY_INTERVAL),
+            PortAttempt::Open(ports[0].clone())
+        );
+        runtime.on_opened(&ports[0]);
+        assert!(runtime.is_open());
+        assert_eq!(runtime.resolved(), Some(ports[0].as_str()));
+        let expected = format!("MIDI: {}", ports[0]);
+        assert_eq!(runtime.status_line().as_deref(), Some(expected.as_str()));
+        // The stored preference did not change, and re-selecting the same
+        // controller (the picker hands back today's full name) is not a change.
+        assert_eq!(runtime.desired_identity(), Some("MIDI Mix:MIDI Mix MIDI 1"));
+        assert!(!runtime.set_desired(Some(ports[0].clone())));
+        assert!(runtime.is_open());
     }
 
     #[test]
     fn switching_the_port_restarts_the_retry_clock() {
         let start = Instant::now();
+        let ports = vec!["a".to_string(), "b".to_string()];
         let mut runtime = MidiRuntime::new(Some("a".to_string()));
-        assert!(runtime.attempt(start).is_some());
+        assert_eq!(runtime.attempt(&ports, start), PortAttempt::Open("a".into()));
         runtime.on_opened("a");
         // Same port: no change, the connection is kept.
         assert!(!runtime.set_desired(Some("a".to_string())));
@@ -1592,14 +2216,23 @@ mod tests {
         // Another port: closed at once, and the new one is due immediately.
         assert!(runtime.set_desired(Some("b".to_string())));
         assert!(!runtime.is_open());
-        assert_eq!(runtime.attempt(start), Some("b".to_string()));
+        assert_eq!(runtime.attempt(&ports, start), PortAttempt::Open("b".into()));
         // `None` = MIDI off: nothing is ever attempted again.
         assert!(runtime.set_desired(None));
-        assert_eq!(runtime.attempt(start + RETRY_INTERVAL * 5), None);
+        assert_eq!(
+            runtime.attempt(&ports, start + RETRY_INTERVAL * 5),
+            PortAttempt::Nothing
+        );
         // A stray "opened" for a port we no longer want is not a success.
-        runtime.set_desired(Some("c".to_string()));
+        assert!(runtime.set_desired(Some("c".to_string())));
         runtime.on_opened("b");
         assert!(!runtime.is_open());
+        // `c` is not in the list: the attempt is a *lookup* that finds nothing, not
+        // an `open` of a dead name.
+        assert!(matches!(
+            runtime.attempt(&ports, start + RETRY_INTERVAL * 5),
+            PortAttempt::Missed(_)
+        ));
     }
 
     #[test]
@@ -1607,7 +2240,7 @@ mod tests {
         let start = Instant::now();
         let mut runtime = MidiRuntime::new(Some("MIDI Mix".to_string()));
         assert_eq!(runtime.status_line(), None, "nothing to say yet");
-        let _ = runtime.attempt(start);
+        let _ = runtime.attempt(&[], start);
         runtime.on_opened("MIDI Mix");
         assert_eq!(runtime.status_line().as_deref(), Some("MIDI: MIDI Mix"));
         runtime.on_lost("port closed");
@@ -1617,5 +2250,47 @@ mod tests {
         // No controller selected: the status notice says nothing.
         runtime.set_desired(None);
         assert_eq!(runtime.status_line(), None);
+        // A port list failure with no controller selected still speaks.
+        let mut broken = MidiRuntime::new(None);
+        broken.on_failed("no ALSA sequencer: /dev/snd/seq is missing");
+        assert_eq!(
+            broken.status_line().as_deref(),
+            Some("MIDI: no ALSA sequencer: /dev/snd/seq is missing")
+        );
+    }
+
+    /// The old line promised "retrying every 2 s" even when the port it retried
+    /// could not exist any more.  Each case now says what is actually going to
+    /// happen.
+    #[test]
+    fn the_status_line_does_not_promise_a_retry_that_cannot_succeed() {
+        let start = Instant::now();
+        // Two ports answer to that identity: only the user can decide.
+        let ports = vec![
+            "Keystation:Keystation 49 MIDI 1 20:0".to_string(),
+            "Keystation:Keystation 49 MIDI 1 24:0".to_string(),
+        ];
+        let mut ambiguous = MidiRuntime::new(Some("Keystation:Keystation 49 MIDI 1".to_string()));
+        assert!(matches!(
+            ambiguous.attempt(&ports, start),
+            PortAttempt::Missed(PortMiss::Ambiguous(_))
+        ));
+        let line = ambiguous.status_line().expect("the ambiguity is reported");
+        assert!(line.contains("pick one"), "{line}");
+        assert!(!line.contains("retrying"), "{line}");
+        // Absent: the lookup is repeated, so plugging the controller back in *does*
+        // bring it back — say that, not "unavailable".
+        let mut absent = MidiRuntime::new(Some("MIDI Mix:MIDI Mix MIDI 1".to_string()));
+        assert!(matches!(
+            absent.attempt(&[], start),
+            PortAttempt::Missed(PortMiss::Absent { .. })
+        ));
+        let line = absent.status_line().expect("the absence is reported");
+        assert!(line.contains("plug the controller in"), "{line}");
+        assert!(line.contains("every 2 s"), "{line}");
+        assert!(!line.contains("unavailable"), "{line}");
+        // Nothing is attempted before the first attempt: no line at all.
+        let fresh = MidiRuntime::new(Some("MIDI Mix".to_string()));
+        assert_eq!(fresh.status_line(), None);
     }
 }

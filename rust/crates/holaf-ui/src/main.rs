@@ -384,6 +384,13 @@ struct MidiDevice {
     /// The last port-list failure, so a missing ALSA sequencer is logged once per
     /// change instead of twice a second.
     list_error: Option<String>,
+    /// The port list the automatic selection last ran on (see
+    /// [`Self::retry_auto_select`]): the probe runs every 2 s, and "no controller
+    /// recognised" must not be logged at that rate.
+    auto_tried: Option<Vec<String>>,
+    /// The last miss the retry loop reported, so the same sentence is not logged
+    /// five times a screen.
+    last_miss: Option<String>,
     /// The window's `egui::Context`, handed to the MIDI reader thread so a
     /// message can wake the UI at once (`MidiPort::open_with_wake`).  Set on the
     /// first frame: without it, a knob would only be *seen* on the next vumeter
@@ -400,6 +407,8 @@ impl MidiDevice {
             next_probe: None,
             next_sync: std::time::Instant::now(),
             list_error: None,
+            auto_tried: None,
+            last_miss: None,
             ctx: None,
         }
     }
@@ -412,18 +421,19 @@ impl MidiDevice {
     /// drawn as fast as the controller sends it instead of once per meter tick.
     fn pump(&mut self, state: &mut AppState, now: std::time::Instant) -> bool {
         // 1. The user may have picked another port (menu, picker, --midi).
-        if self.runtime.set_desired(state.midi_port_request.clone()) {
-            self.close(state, "controller changed");
-            self.next_probe = None;
-        }
+        self.follow_selection(state, "controller changed");
 
         // 2. Probe the ports: the picker's list, and the answer to "is my
         //    controller still there?".
         let probed = self.probe(state, now);
         if let Some(port) = &self.port {
-            if !state.midi_ports.iter().any(|name| name == port.name()) {
-                let name = port.name().to_string();
-                log::warn!("midi: controller {name:?} disappeared - retrying");
+            // Deliberately the **exact** name: the open connection is bound to one
+            // ALSA client, so a controller re-announced under a new client id is a
+            // dead connection — step 3 then resolves the identity to today's name
+            // and opens it again.
+            let name = port.name().to_string();
+            if !holaf_ui::midi::port_present(&state.midi_ports, &name) {
+                log::warn!("midi: controller {name:?} disappeared - looking for it again");
                 self.close(state, &format!("{name} disconnected"));
             }
         }
@@ -432,8 +442,19 @@ impl MidiDevice {
         //    opening would fail the same way, so the attempt is skipped and the
         //    status line carries the reason.
         if probed {
-            if let Some(name) = self.runtime.attempt(now) {
-                self.open(state, &name);
+            // The boot race: `/dev/snd/seq` is not always ready when the window
+            // opens (the startup listing then sees nothing), and a controller
+            // plugged in later must still be picked up in the *same* session.
+            if state.midi_port_auto && state.midi_port_request.is_none() {
+                self.retry_auto_select(state);
+            }
+            // `attempt` resolves the wanted identity against the list it was just
+            // handed: a controller that came back under another ALSA client id is
+            // found again, and a name that no longer exists is never re-opened.
+            match self.runtime.attempt(&state.midi_ports, now) {
+                holaf_ui::midi::PortAttempt::Open(name) => self.open(state, &name),
+                holaf_ui::midi::PortAttempt::Nothing => {}
+                holaf_ui::midi::PortAttempt::Missed(_) => self.report_miss(state),
             }
         }
 
@@ -490,11 +511,41 @@ impl MidiDevice {
                 self.next_probe = Some(now + PROBE_BACKOFF);
                 self.runtime.on_failed(err);
                 state.midi_connected = false;
-                if let Some(line) = self.runtime.status_line() {
-                    state.status = Some(line);
-                }
+                self.publish_status(state);
                 false
             }
+        }
+    }
+
+    /// Follow what the UI wants (menu, picker, `--midi`, automatic pick) into the
+    /// runtime; a change drops the open connection at once, so the next probe opens
+    /// the new one.
+    fn follow_selection(&mut self, state: &mut AppState, reason: &str) {
+        if self.runtime.set_desired(state.midi_port_request.clone()) {
+            self.close(state, reason);
+            self.next_probe = None;
+        }
+    }
+
+    /// Run the automatic selection again when the port list changed.
+    ///
+    /// `main` runs it once before the window opens, which is a race: `/dev/snd/seq`
+    /// is often not ready yet, the list is empty, and without this retry the
+    /// controller would stay silent for the whole session.  `midi_port_auto` is the
+    /// guard that keeps an explicit choice (including "No controller", `null`) out
+    /// of it; the list comparison keeps the "none recognised" line from being logged
+    /// every 2 s.
+    fn retry_auto_select(&mut self, state: &mut AppState) {
+        if state.midi_ports.is_empty() {
+            self.auto_tried = None;
+            return;
+        }
+        if self.auto_tried.as_ref() == Some(&state.midi_ports) {
+            return;
+        }
+        self.auto_tried = Some(state.midi_ports.clone());
+        if auto_select_midi_port(state) {
+            self.follow_selection(state, "controller adopted");
         }
     }
 
@@ -506,7 +557,8 @@ impl MidiDevice {
                 self.runtime.on_opened(name);
                 state.midi_port_name = Some(name.to_string());
                 state.midi_connected = true;
-                state.status = Some(format!("MIDI: {name}"));
+                self.last_miss = None;
+                self.publish_status(state);
                 // The lamps must match the mixer at once (`_sync_initial_midi_leds`,
                 // which Qt delayed by 200 ms because some controllers drop the
                 // very first messages).
@@ -516,21 +568,41 @@ impl MidiDevice {
                 log::warn!("midi: cannot open {name:?}: {err}");
                 self.runtime.on_failed(err);
                 state.midi_connected = false;
-                if let Some(line) = self.runtime.status_line() {
-                    state.status = Some(line);
-                }
+                self.publish_status(state);
             }
         }
     }
 
     fn close(&mut self, state: &mut AppState, reason: &str) {
-        self.port = None;
-        self.runtime.on_lost(reason);
+        // Only a port that was *open* counts as lost: dropping a selection (or
+        // switching to another one) must not read as "your controller failed".
+        if self.port.take().is_some() {
+            self.runtime.on_lost(reason);
+        }
         state.midi_connected = false;
         state.midi_port_name = None;
+        self.publish_status(state);
+    }
+
+    /// Put the runtime's one-line verdict in the status notice (nothing when it has
+    /// nothing to say).
+    fn publish_status(&mut self, state: &mut AppState) {
         if let Some(line) = self.runtime.status_line() {
             state.status = Some(line);
         }
+    }
+
+    /// Nothing could be opened: say *why*, once per change (the lookup repeats every
+    /// 2 s and would otherwise fill the log with the same sentence).
+    fn report_miss(&mut self, state: &mut AppState) {
+        let Some(line) = self.runtime.status_line() else {
+            return;
+        };
+        if self.last_miss.as_deref() != Some(line.as_str()) {
+            log::warn!("midi: {line}");
+            self.last_miss = Some(line.clone());
+        }
+        state.status = Some(line);
     }
 
     /// Apply everything the controller has queued.  Returns how many messages
@@ -568,7 +640,8 @@ impl MidiDevice {
 /// This is the single most useful thing the log can say for a controller that
 /// does not answer: the exact names `--midi` and the port picker expect (with
 /// several devices, "MIDI Mix MIDI 1" and "Midi Through Port-0" are otherwise
-/// indistinguishable from a typo).
+/// indistinguishable from a typo).  Each name is printed with its **identity**
+/// when they differ — the part that survives a reboot, and what the config stores.
 #[cfg(feature = "midi")]
 fn log_midi_ports(state: &mut AppState) {
     match holaf_ui::midi::MidiPort::ports() {
@@ -580,11 +653,11 @@ fn log_midi_ports(state: &mut AppState) {
             } else {
                 log::info!("midi: {} input port(s):", ports.inputs.len());
                 for name in &ports.inputs {
-                    log::info!("midi:   in  {name}");
+                    log::info!("midi:   in  {}", describe_port(name));
                 }
             }
             for name in &ports.outputs {
-                log::info!("midi:   out {name} (LED feedback)");
+                log::info!("midi:   out {} (LED feedback)", describe_port(name));
             }
         }
         Err(err) => {
@@ -597,6 +670,20 @@ fn log_midi_ports(state: &mut AppState) {
     }
 }
 
+/// A port name for a human: the raw ALSA name, plus its identity when the two
+/// differ (`"MIDI Mix:MIDI Mix MIDI 1 24:0" (identity "MIDI Mix:MIDI Mix MIDI 1")`).
+///
+/// The identity is what `ui_rust.midi_port` stores and what a `--midi` argument may
+/// use, so printing only the full name left the user unable to recognise it.
+#[cfg(feature = "midi")]
+fn describe_port(name: &str) -> String {
+    let identity = holaf_ui::midi::port_identity(name);
+    match &identity.ids {
+        Some(_) => format!("{name} (identity {:?})", identity.identity),
+        None => name.to_string(),
+    }
+}
+
 /// Pick a controller when the config does not name one.
 ///
 /// `ui_rust.midi_port` absent = never chosen: recognise the MIDI Mix (or the only
@@ -604,22 +691,32 @@ fn log_midi_ports(state: &mut AppState) {
 /// UI re-picked a port at every start (`_init_midi`: first name containing "mix",
 /// else the first port); here the choice is remembered, and an *explicit* "no
 /// controller" is never overridden.
+///
+/// Called once before the window opens **and** again by the shell whenever the port
+/// list changes ([`MidiDevice::retry_auto_select`]), because the first call races
+/// with `/dev/snd/seq`.  Returns whether a controller was adopted.
 #[cfg(feature = "midi")]
-fn auto_select_midi_port(state: &mut AppState) {
+fn auto_select_midi_port(state: &mut AppState) -> bool {
     if !state.midi_port_auto || state.midi_port_request.is_some() {
-        return;
+        return false;
     }
     let ports = state.midi_ports.clone();
     match holaf_ui::midi::choose_port(&ports, None) {
         Some(name) => {
+            // `adopt_midi_port` stores the **identity**, so the auto-selection
+            // survives the next reboot like a manual choice.
             log::info!("midi: selected {name:?} automatically (MIDI port menu to change it)");
             state.adopt_midi_port(&name, std::time::Instant::now());
+            true
         }
-        None if !ports.is_empty() => log::info!(
-            "midi: {} controller(s) found, none recognised - pick one in the MIDI port menu",
-            ports.len()
-        ),
-        None => {}
+        None if !ports.is_empty() => {
+            log::info!(
+                "midi: {} controller(s) found, none recognised - pick one in the MIDI port menu",
+                ports.len()
+            );
+            false
+        }
+        None => false,
     }
 }
 
@@ -640,9 +737,13 @@ fn main() -> ExitCode {
                 if ports.inputs.is_empty() {
                     println!("no MIDI input found");
                 } else {
-                    println!("MIDI inputs ({}) - the names --midi accepts:", ports.inputs.len());
+                    println!(
+                        "MIDI inputs ({}) - the names --midi accepts (full name, or the identity \
+                         in brackets, which survives a reboot):",
+                        ports.inputs.len()
+                    );
                     for name in &ports.inputs {
-                        println!("  {name}");
+                        println!("  {}", describe_port(name));
                     }
                 }
                 if ports.outputs.is_empty() {
@@ -650,7 +751,7 @@ fn main() -> ExitCode {
                 } else {
                     println!("MIDI outputs ({}) - LED feedback:", ports.outputs.len());
                     for name in &ports.outputs {
-                        println!("  {name}");
+                        println!("  {}", describe_port(name));
                     }
                 }
             }
@@ -749,7 +850,8 @@ fn main() -> ExitCode {
     #[cfg(feature = "midi")]
     let midi = {
         // `--midi PORT` overrides the stored controller for this run (a test
-        // harness, a second controller); it is not persisted.
+        // harness, a second controller); it is not persisted.  A full name and an
+        // identity are both accepted (`resolve_port`).
         if let Some(name) = args.midi_port.clone() {
             log::info!("midi: --midi {name:?} overrides the stored controller");
             state.midi_port_request = Some(name);
@@ -757,8 +859,11 @@ fn main() -> ExitCode {
         }
         log_midi_ports(&mut state);
         auto_select_midi_port(&mut state);
-        if let Some(name) = &state.midi_port_request {
-            log::info!("midi: will listen on {name:?}");
+        if let Some(wanted) = &state.midi_port_request {
+            // The *identity* is what the retry loop will look for, whatever ids the
+            // sequencer hands out: say that, not the raw name it came from.
+            let identity = holaf_ui::midi::port_identity(wanted).identity;
+            log::info!("midi: will look for the controller with identity {identity:?}");
         }
         MidiDevice::new(state.midi_port_request.clone())
     };
@@ -835,20 +940,23 @@ mod tests {
 
     /// A configured controller that is **not there** must not fail the app: the
     /// status bar says so, the port list is still published for the picker, and
-    /// the retry loop keeps trying (instead of hammering every frame).
+    /// the retry loop keeps *looking* (instead of hammering every frame).
     ///
     /// Runs in both worlds on purpose: on a desktop the ALSA sequencer answers
-    /// and the open fails ("no MIDI input named …"); in a container without
-    /// `/dev/snd/seq` the port *list* fails first. The user-visible outcome is the
-    /// same.
+    /// and the lookup finds nothing ("no MIDI input named …"); in a container
+    /// without `/dev/snd/seq` the port *list* fails first. The user-visible outcome
+    /// is the same.
     #[cfg(feature = "midi")]
     #[test]
     fn a_missing_controller_is_reported_and_retried_not_fatal() {
         use std::time::{Duration, Instant};
 
         let mut state = AppState::demo();
-        let missing = "holaf-ui:no-such-controller 255:0".to_string();
-        state.midi_port_request = Some(missing.clone());
+        // A whole ALSA name, as an older config stored it: the status must name the
+        // *identity* (the part that could come back) and the message must not
+        // promise to re-open a name that cannot exist any more.
+        let missing = "holaf-ui:no-such-controller 255:0";
+        state.midi_port_request = Some(missing.to_string());
         state.midi_port_auto = false;
         let mut device = MidiDevice::new(state.midi_port_request.clone());
 
@@ -858,8 +966,7 @@ mod tests {
         assert!(!device.runtime.is_open());
         assert_eq!(state.midi_port_name, None);
         let line = state.status.clone().expect("the status bar explains it");
-        assert!(line.contains(&missing), "{line}");
-        assert!(line.contains("retrying"), "{line}");
+        assert!(line.contains("holaf-ui:no-such-controller"), "{line}");
         // Either the list was readable (and is offered to the picker) or the
         // reason it was not is published: never a silent void.
         assert!(
@@ -868,7 +975,7 @@ mod tests {
         );
         // The retry has a floor (2 s): half a second later nothing is attempted
         // again, so a missing controller does not spin every frame.  (When the
-        // sequencer itself is missing, the *list* failed and no open was tried at
+        // sequencer itself is missing, the *list* failed and no lookup was tried at
         // all — the backoff is 10 s there, see `probe`.)
         let probed = state.midi_ports_error.is_none();
         if probed {
@@ -882,17 +989,19 @@ mod tests {
                 Some(attempted_at),
                 "no attempt before the retry interval"
             );
+            let ports = state.midi_ports.clone();
             let mut clock = device.runtime.clone();
             assert_eq!(
-                clock.attempt(attempted_at + std::time::Duration::from_millis(1999)),
-                None,
+                clock.attempt(&ports, attempted_at + std::time::Duration::from_millis(1999)),
+                holaf_ui::midi::PortAttempt::Nothing,
                 "not due one millisecond early"
             );
             assert!(
-                clock
-                    .attempt(attempted_at + holaf_ui::midi::RETRY_INTERVAL)
-                    .is_some(),
-                "due again after the interval"
+                matches!(
+                    clock.attempt(&ports, attempted_at + holaf_ui::midi::RETRY_INTERVAL),
+                    holaf_ui::midi::PortAttempt::Missed(_)
+                ),
+                "due again after the interval - and it is a lookup, not a doomed open"
             );
         }
         assert!(!state.midi_connected, "and nothing was opened in between");
@@ -901,7 +1010,55 @@ mod tests {
         state.apply(holaf_ui::app::UiAction::MidiPortSelected { name: None });
         device.pump(&mut state, now + Duration::from_secs(6));
         assert_eq!(device.runtime.desired(), None);
-        assert_eq!(device.runtime.attempt(now + Duration::from_secs(8)), None);
+        assert_eq!(
+            device.runtime.attempt(&[], now + Duration::from_secs(8)),
+            holaf_ui::midi::PortAttempt::Nothing
+        );
         assert_eq!(state.midi_port_request, None);
+    }
+
+    /// The boot race of the report: the window opens before `/dev/snd/seq` is ready,
+    /// so the startup listing is empty and the controller must **not** stay mute for
+    /// the whole session.
+    #[cfg(feature = "midi")]
+    #[test]
+    fn an_empty_port_list_at_startup_does_not_disable_the_controller_for_the_session() {
+        let mut state = AppState::demo();
+        // A fresh config: `ui_rust.midi_port` absent, the automatic pick is allowed.
+        assert!(state.midi_port_auto);
+        assert_eq!(state.midi_port_request, None);
+        // …and nothing is visible yet (what `main` sees in a container, or on a
+        // desktop whose sequencer is still coming up).
+        state.midi_ports.clear();
+        assert!(!auto_select_midi_port(&mut state));
+        assert_eq!(state.midi_port_request, None, "nothing was adopted");
+        assert!(state.midi_port_auto, "and the automatic pick is still allowed");
+
+        // The box appears at the next probe (2 s later): the shell retries.
+        state.midi_ports = vec!["MIDI Mix:MIDI Mix MIDI 1 28:0".to_string()];
+        assert!(auto_select_midi_port(&mut state));
+        assert_eq!(
+            state.midi_port_request.as_deref(),
+            Some("MIDI Mix:MIDI Mix MIDI 1"),
+            "the *identity* is adopted, so the next reboot keeps working"
+        );
+        assert!(!state.midi_port_auto, "the choice is now the user's");
+        // The runtime follows at the same moment instead of one frame later.
+        let mut runtime = holaf_ui::midi::MidiRuntime::new(state.midi_port_request.clone());
+        assert!(
+            matches!(
+                runtime.attempt(&state.midi_ports, std::time::Instant::now()),
+                holaf_ui::midi::PortAttempt::Open(_)
+            ),
+            "the adopted identity resolves against the list that was just read"
+        );
+        // An explicit "No controller" is never overridden by that retry.
+        let mut off = AppState::demo();
+        off.midi_port_auto = false;
+        off.midi_ports = vec!["MIDI Mix:MIDI Mix MIDI 1 24:0".to_string()];
+        assert!(!auto_select_midi_port(&mut off));
+        assert_eq!(off.midi_port_request, None);
+        off.strips.clear();
+        state.strips.clear();
     }
 }

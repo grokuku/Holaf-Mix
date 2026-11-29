@@ -52,7 +52,9 @@ use crate::diagnostics::{DiagnosticsState, Inputs, Report};
 use crate::dialogs::{AddStripDialog, DeleteConfirm, DevicePicker, FxSettings};
 use crate::engine_json::DeviceInfo;
 use crate::meters::{Envelope, MeterBoard, METER_INTERVAL};
-use crate::midi::{Binding, MidiMap, MidiMessage, MidiOutcome, MidiTarget};
+use crate::midi::{
+    port_identity, resolve_port, Binding, MidiMap, MidiMessage, MidiOutcome, MidiTarget,
+};
 use crate::theme::images::ImageCache;
 use crate::theme::resolve::{resolve, ResolvedStripStyle, StripDescriptor};
 use crate::theme::ThemeFile;
@@ -668,7 +670,7 @@ impl AppState {
         let path = path.as_ref();
         let mut state = Self::from_strips(Vec::new(), ThemeFile::holaf_dark());
         match UiConfig::open(path) {
-            Ok(config) => {
+            Ok(mut config) => {
                 let strips = config.strips();
                 let theme = load_theme(config.theme(), path);
                 let geometry = config.geometry();
@@ -707,13 +709,33 @@ impl AppState {
                 // name contained "mix" at every start — so this is a Rust-only
                 // preference, and its absence is what triggers the automatic
                 // pick in the shell.
-                state.midi_port_request = config.ui_rust_string("midi_port");
+                //
+                // What is stored (and what this reads) is the port's **identity**:
+                // the name without the ALSA client/port ids ("… MIDI 1 24:0" →
+                // "… MIDI 1"), because those ids change at every reboot and a
+                // value that pins them is a controller lost for good.  A config
+                // written by an older build therefore repairs itself here: it is
+                // read as its identity, and rewritten in that form on the first
+                // save, so the next start cannot inherit a dead name.
+                let stored = config.ui_rust_string("midi_port");
+                state.midi_port_request = stored
+                    .as_deref()
+                    .map(|name| port_identity(name).identity)
+                    .filter(|identity| !identity.is_empty());
+                if let Some(identity) = state.midi_port_request.as_deref() {
+                    log::info!("midi: configured controller {identity:?} (identity)");
+                    if stored.as_deref() != Some(identity) {
+                        log::info!(
+                            "midi: ui_rust.midi_port {:?} migrated to its identity {identity:?}",
+                            stored.unwrap_or_default()
+                        );
+                        config.set_ui_rust_string("midi_port", Some(identity));
+                        config.request_save(std::time::Instant::now());
+                    }
+                }
                 // Only an *absent* key leaves the automatic pick enabled: an
                 // explicit "No controller" (`null`) is a decision, not a default.
                 state.midi_port_auto = !config.ui_rust_has("midi_port");
-                if let Some(name) = &state.midi_port_request {
-                    log::info!("midi: configured controller {name:?}");
-                }
                 state.config = Some(config);
             }
             Err(err) => {
@@ -1076,17 +1098,24 @@ impl AppState {
             UiAction::OpenMidiPortPicker => {
                 // The list is the shell's (`state.midi_ports`, refreshed every
                 // retry interval); opening asks for nothing and never blocks.
-                self.midi_port_picker = Some(crate::dialogs::MidiPortPicker {
-                    selected: self.midi_port_request.clone(),
+                // The stored preference is an *identity* while the list holds full
+                // names, so the entry it resolves to today is what gets preselected
+                // (no resolution yet → the stored value, which is what the user
+                // chose).
+                let selected = self.midi_port_request.as_deref().map(|wanted| {
+                    resolve_port(&self.midi_ports, wanted).unwrap_or_else(|_| wanted.to_string())
                 });
+                self.midi_port_picker = Some(crate::dialogs::MidiPortPicker { selected });
             }
             UiAction::MidiPortSelected { name } => {
                 self.midi_port_picker = None;
+                // What is stored is the **identity**, never the full name: the ALSA
+                // client id in a full name (`… 24:0`) changes at every reboot, and a
+                // config that pinned it lost the controller for good.
                 let name = name
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_string);
+                    .map(|name| port_identity(name).identity)
+                    .filter(|identity| !identity.is_empty());
                 if name == self.midi_port_request {
                     // Re-picking the same port is not a change: no write, no
                     // reconnect (the connection must not be dropped for nothing).
@@ -2298,14 +2327,20 @@ impl AppState {
     ///
     /// Persisted at once (`ui_rust.midi_port`) so the next start connects to the
     /// same port even if the user never touches the menu — which is what "it
-    /// picked up my MIDI Mix by itself" has to mean.
+    /// picked up my MIDI Mix by itself" has to mean.  The **identity** is stored
+    /// (see [`port_identity`]): the next start finds the box again whatever ALSA
+    /// client id it received in the meantime.
     pub fn adopt_midi_port(&mut self, name: &str, now: Instant) {
-        self.midi_port_request = Some(name.to_string());
+        let identity = port_identity(name).identity;
+        if identity.is_empty() {
+            return;
+        }
+        self.midi_port_request = Some(identity.clone());
         self.midi_port_auto = false;
         if let Some(config) = &mut self.config {
-            config.set_ui_rust_string("midi_port", Some(name));
+            config.set_ui_rust_string("midi_port", Some(&identity));
         }
-        self.status = Some(format!("MIDI: {name}"));
+        self.status = Some(format!("MIDI: {identity}"));
         self.request_save(now);
     }
 
@@ -4833,7 +4868,8 @@ mod tests {
     /// Selecting a controller stores it under `ui_rust.midi_port` (a Rust-only
     /// key: Python ignores it), and the choice survives a restart — including the
     /// explicit "no controller" (`null`), which must not be overridden by the
-    /// automatic pick.
+    /// automatic pick.  What is stored is the **identity**, not the full ALSA name:
+    /// the client id in `… 24:0` changes at every reboot.
     #[test]
     fn picking_a_port_persists_it_and_is_reloaded() {
         let path = scratch_config("midi-port");
@@ -4848,16 +4884,14 @@ mod tests {
         });
         assert_eq!(
             s.midi_port_request.as_deref(),
-            Some("MIDI Mix:MIDI Mix MIDI 1 24:0")
+            Some("MIDI Mix:MIDI Mix MIDI 1"),
+            "the ALSA client id is not part of what we remember"
         );
         assert!(!s.midi_port_auto);
         assert!(s.midi_port_picker.is_none(), "the dialog closes");
         s.save_pending(now + crate::config::SAVE_DEBOUNCE);
         let document = holaf_core::config::load_config(&path).unwrap();
-        assert_eq!(
-            document["ui_rust"]["midi_port"],
-            "MIDI Mix:MIDI Mix MIDI 1 24:0"
-        );
+        assert_eq!(document["ui_rust"]["midi_port"], "MIDI Mix:MIDI Mix MIDI 1");
         // …and the MIDI mappings of the user's config are still there.
         assert_eq!(document["strips"][0]["midi_volume"]["control"], 61);
         assert!(document.get("window_geometry").is_some());
@@ -4865,7 +4899,7 @@ mod tests {
         let mut reloaded = AppState::from_config(&path);
         assert_eq!(
             reloaded.midi_port_request.as_deref(),
-            Some("MIDI Mix:MIDI Mix MIDI 1 24:0")
+            Some("MIDI Mix:MIDI Mix MIDI 1")
         );
         assert!(!reloaded.midi_port_auto, "a stored port disables auto-pick");
         // "No controller" is a decision, not a default.
@@ -4886,18 +4920,25 @@ mod tests {
     /// Re-picking the port that is already selected is not a change: no config
     /// write, no reconnect (a needless `close`+`open` would drop the controller
     /// every time the user confirms the dialog) — but the action is still
-    /// recorded, so whoever drains `pending_actions` sees it.
+    /// recorded, so whoever drains `pending_actions` sees it.  The comparison is
+    /// by **identity**: the picker hands back the full name ALSA announces *now*,
+    /// while the state holds the identity — with the client id changing at every
+    /// reboot, comparing the two strings would drop the controller for nothing.
     #[test]
     fn reselecting_the_same_port_changes_nothing() {
         let mut s = state();
-        s.midi_port_request = Some("MIDI Mix:MIDI Mix MIDI 1 24:0".to_string());
+        s.midi_port_request = Some("MIDI Mix:MIDI Mix MIDI 1".to_string());
         s.midi_connected = true;
         s.midi_port_name = Some("MIDI Mix:MIDI Mix MIDI 1 24:0".to_string());
         let before = s.pending_action_count();
         s.apply(UiAction::MidiPortSelected {
             name: Some(" MIDI Mix:MIDI Mix MIDI 1 24:0 ".to_string()),
         });
-        assert_eq!(s.midi_port_request.as_deref(), Some("MIDI Mix:MIDI Mix MIDI 1 24:0"));
+        assert_eq!(
+            s.midi_port_request.as_deref(),
+            Some("MIDI Mix:MIDI Mix MIDI 1"),
+            "re-picking the same controller does not rewrite the preference"
+        );
         assert!(s.midi_connected, "the connection is not dropped");
         assert_eq!(s.midi_port_name.as_deref(), Some("MIDI Mix:MIDI Mix MIDI 1 24:0"));
         assert!(s.midi_port_picker.is_none(), "the dialog still closes");
@@ -4906,6 +4947,76 @@ mod tests {
             before + 1,
             "the action is recorded even when it is a no-op"
         );
+    }
+
+    /// The config of an older build pinned the whole ALSA name (`… 24:0`).  It must
+    /// be read as its **identity**, repaired on the first save — and, the whole
+    /// point, the next start must connect even though the client id changed.
+    #[test]
+    fn the_legacy_full_name_in_the_config_is_migrated() {
+        use serde_json::json;
+
+        let path = scratch_config("midi-port-legacy");
+        // What the previous build wrote: the full name, client id included.
+        let mut raw = holaf_core::config::load_config(&path).unwrap();
+        raw["ui_rust"] = json!({"midi_port": "MIDI Mix:MIDI Mix MIDI 1 24:0"});
+        holaf_core::config::save_config_atomic(&path, &raw).unwrap();
+
+        let mut s = AppState::from_config(&path);
+        assert_eq!(
+            s.midi_port_request.as_deref(),
+            Some("MIDI Mix:MIDI Mix MIDI 1"),
+            "read as its identity: a dead name must not survive a reboot"
+        );
+        assert!(
+            !s.midi_port_auto,
+            "a stored choice still disables the automatic pick"
+        );
+        // Repaired at once: the loader asks for a save, the shell writes it.
+        let now = s.clock();
+        s.save_pending(now + crate::config::SAVE_DEBOUNCE * 2);
+        let document = holaf_core::config::load_config(&path).unwrap();
+        assert_eq!(document["ui_rust"]["midi_port"], "MIDI Mix:MIDI Mix MIDI 1");
+        // …and the rest of the file is untouched (strips, Qt geometry).
+        assert_eq!(document["strips"][0]["midi_volume"]["control"], 61);
+        assert!(document.get("window_geometry").is_some());
+
+        // Second start: ALSA hands the controller another client id.
+        let mut reloaded = AppState::from_config(&path);
+        assert_eq!(
+            reloaded.midi_port_request.as_deref(),
+            Some("MIDI Mix:MIDI Mix MIDI 1")
+        );
+        let ports = vec!["MIDI Mix:MIDI Mix MIDI 1 28:0".to_string()];
+        let mut runtime = crate::midi::MidiRuntime::new(reloaded.midi_port_request.clone());
+        assert_eq!(
+            runtime.attempt(&ports, Instant::now()),
+            crate::midi::PortAttempt::Open(ports[0].clone()),
+            "the controller is found again — this used to be impossible"
+        );
+
+        // An explicit "no controller" (`null`) is a decision: the migration never
+        // writes over it.
+        raw["ui_rust"] = json!({"midi_port": serde_json::Value::Null});
+        holaf_core::config::save_config_atomic(&path, &raw).unwrap();
+        let mut off = AppState::from_config(&path);
+        assert_eq!(off.midi_port_request, None);
+        assert!(!off.midi_port_auto);
+        let off_now = off.clock();
+        off.save_pending(off_now + crate::config::SAVE_DEBOUNCE * 2);
+        let document = holaf_core::config::load_config(&path).unwrap();
+        assert_eq!(
+            document["ui_rust"]["midi_port"],
+            serde_json::Value::Null,
+            "`null` means \"no controller\" and is never overwritten"
+        );
+
+        off.strips.clear();
+        off.config.as_mut().unwrap().cancel_save();
+        reloaded.strips.clear();
+        reloaded.config.as_mut().unwrap().cancel_save();
+        s.strips.clear();
+        s.config.as_mut().unwrap().cancel_save();
     }
 
     /// Deleting a strip ends a learn armed on it: the mapping would have nowhere

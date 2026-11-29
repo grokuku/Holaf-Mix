@@ -451,6 +451,11 @@ fn a_bare_number_mapping_is_understood_and_repaired() {
 /// key to be compatible with.  The Rust UI adds `ui_rust.midi_port` — its own
 /// namespace, which Python's `load_config`/`save_config` copy through untouched
 /// because they rewrite only `strips[]` and `window_geometry`.
+///
+/// What it stores is the port's **identity** (`MIDI Mix:MIDI Mix MIDI 1`), not the
+/// name ALSA announced: the `<client id>:<port id>` suffix changes at every reboot,
+/// and a config that pinned it kept the controller mute for ever (see
+/// `midi::port_identity`).
 #[test]
 fn the_port_preference_has_its_own_key_and_python_keeps_it() {
     let path = copy_of_repo_config("port-key");
@@ -465,8 +470,8 @@ fn the_port_preference_has_its_own_key_and_python_keeps_it() {
     state.save_pending(now + holaf_ui::config::SAVE_DEBOUNCE);
     let saved = holaf_core::config::load_config(&path).unwrap();
     assert_eq!(
-        saved["ui_rust"]["midi_port"], "MIDI Mix:MIDI Mix MIDI 1 24:0",
-        "a Rust-only namespace, where Python's own keys never appear"
+        saved["ui_rust"]["midi_port"], "MIDI Mix:MIDI Mix MIDI 1",
+        "the identity, in a Rust-only namespace where Python's own keys never appear"
     );
     assert!(
         saved.get("midi_port").is_none(),
@@ -476,9 +481,16 @@ fn the_port_preference_has_its_own_key_and_python_keeps_it() {
     let mut reloaded = AppState::from_config(&path);
     assert_eq!(
         reloaded.midi_port_request.as_deref(),
-        Some("MIDI Mix:MIDI Mix MIDI 1 24:0")
+        Some("MIDI Mix:MIDI Mix MIDI 1")
     );
     assert!(!reloaded.midi_port_auto);
+    // …and the box is found again after ALSA hands it another client id.
+    let ports = vec!["MIDI Mix:MIDI Mix MIDI 1 28:0".to_string()];
+    let mut runtime = holaf_ui::midi::MidiRuntime::new(reloaded.midi_port_request.clone());
+    assert_eq!(
+        runtime.attempt(&ports, std::time::Instant::now()),
+        holaf_ui::midi::PortAttempt::Open(ports[0].clone())
+    );
     reloaded.strips.clear();
     reloaded.config.as_mut().unwrap().cancel_save();
     state.strips.clear();

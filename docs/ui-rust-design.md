@@ -819,28 +819,51 @@ tout court. Le port Rust ajoute donc sa propre préférence —
 
 ### 10ter.3 Sélection du port, démarrage, reconnexion
 
-1. **Démarrage** : `ui_rust.midi_port` présent et dans la liste → ouvert. Absent
-   (**jamais choisi**) → `choose_port()` reconnaît le MIDI Mix (`midi mix` puis
-   `mix`), sinon l'unique port s'il n'y en a qu'un, sinon rien ; le choix est
-   **mémorisé** (premier démarrage « plug and play »). Absent de la liste →
-   avertissement + liste des ports dans le log, et le nom reste attendu.
+> **MISE À JOUR 2026-11-29 — l'identité du port, pas son nom complet.**
+> `midir`/ALSA annoncent un port sous la forme `<client>:<port> <id client>:<id
+> port>` (`MIDI Mix:MIDI Mix MIDI 1 24:0`) ; les deux numéros sont attribués par
+> le séquenceur et **changent à chaque redémarrage et rebranchement**. Un port
+> mémorisé sous son nom complet devenait donc introuvable dès le premier reboot :
+> le contrôleur restait muet et la boucle de reconnexion réessayait toutes les 2 s
+> un nom qui ne pouvait structurellement plus revenir. `ui_rust.midi_port` stocke
+> désormais l'**identité** (`midi::port_identity` : le nom sans `<id>:<id>`) et
+> toutes les comparaisons passent par une cascade unique (`midi::resolve_port`) :
+> nom exact → même identité → correspondance souple insensible à la casse **si un
+> seul candidat** → ambiguïté (rien n'est ouvert, message explicite) → absent
+> (l'identité est conservée et la recherche continue). Un `config.json` écrit par
+> une version antérieure est lu comme son identité et **réparé au premier save**.
+
+1. **Démarrage** : `ui_rust.midi_port` (une **identité**) résolu dans la liste →
+   ouvert, même si l'id client ALSA a changé. Absent (**jamais choisi**) →
+   `choose_port()` reconnaît le MIDI Mix (`midi mix` puis `mix`), sinon l'unique
+   port s'il n'y en a qu'un, sinon rien ; le choix est **mémorisé** sous forme
+   d'identité (premier démarrage « plug and play »). Absent de la liste →
+   avertissement + liste des ports dans le log, et l'identité reste attendue (la
+   liste est relue toutes les 2 s ; l'auto-sélection est retentée si elle était
+   permise — la course avec `/dev/snd/seq` au boot ne condamne plus la session).
    `null` (choix explicite « No controller ») n'est **jamais** écrasé.
-2. **Log de démarrage** : chaque port in/out est listé avec son nom exact
-   (`midi:   in  MIDI Mix:MIDI Mix MIDI 1 24:0`), ce qui est précisément ce que
-   `--midi PORT` et le sélecteur attendent.
+2. **Log de démarrage** : chaque port in/out est listé avec son nom exact et son
+   identité quand elles diffèrent
+   (`midi:   in  MIDI Mix:MIDI Mix MIDI 1 24:0 (identity "MIDI Mix:MIDI Mix MIDI 1")`),
+   ce qui est précisément ce que `--midi PORT` (nom complet **ou** identité) et le
+   sélecteur attendent.
 3. **Menu fenêtre → `MIDI port...`** : la liste des entrées + « No controller » ;
-   la sélection est écrite dans `ui_rust.midi_port` et appliquée à la frame
-   suivante (aucun redémarrage).
+   la sélection est écrite dans `ui_rust.midi_port` (**identité**) et appliquée à
+   la frame suivante (aucun redémarrage).
 4. **Reconnexion** : `MidiRuntime` (pur) impose un essai immédiat puis **toutes
-   les 2 s** (`RETRY_INTERVAL`) tant que le port est absent ou a disparu. La
-   présence est vérifiée en re-listant les ports (midir ne signale pas un
-   débranchement) ; un échec de *listage* (pas de séquenceur ALSA du tout) est une
-   condition statique : backoff à 10 s pour ne pas inonder la console. L'état
-   courant est dans la barre d'état (`MIDI: <port> unavailable (...) - retrying
-   every 2 s`).
-5. **`--midi PORT`** force un port pour la session (non persisté) ;
-   **`--midi-list`** imprime les entrées et les sorties (LED) avec leur nom exact
-   et échoue proprement s'il n'y a pas de séquenceur.
+   les 2 s** (`RETRY_INTERVAL`) — mais chaque essai est une **résolution** contre
+   la liste courante, jamais la réouverture d'un nom mort. La présence est
+   vérifiée en re-listant les ports (midir ne signale pas un débranchement) ; un
+   échec de *listage* (pas de séquenceur ALSA du tout) est une condition statique :
+   backoff à 10 s pour ne pas inonder la console. La barre d'état distingue les
+   trois cas : `MIDI: "<identité>" absent - plug the controller in (looking for it
+   every 2 s)`, `MIDI: N ports match "<identité>" - pick one in the MIDI port menu`
+   (aucun retry ne peut trancher, la ligne ne le promet donc pas) et
+   `MIDI: "<identité>" unavailable (<raison>) - retrying` (le port est là mais
+   refuse de s'ouvrir).
+5. **`--midi PORT`** force un port pour la session (non persisté ; nom complet ou
+   identité) ; **`--midi-list`** imprime les entrées et les sorties (LED) avec leur
+   nom exact et leur identité, et échoue proprement s'il n'y a pas de séquenceur.
 
 ### 10ter.4 Learn : le parcours, identique à Qt
 
@@ -897,7 +920,8 @@ cd rust && cargo test -p holaf-ui --test midi_live -- --nocapture
 ### 10ter.7 Brancher un AKAI MIDI Mix (chez l'utilisateur)
 
 ```bash
-# 1. les noms de ports vus par ALSA ("MIDI Mix:MIDI Mix MIDI 1 24:0")
+# 1. les noms de ports vus par ALSA ("MIDI Mix:MIDI Mix MIDI 1 24:0", identité
+#    entre parenthèses : c'est elle qui survit à un reboot)
 cargo run -p holaf-ui -- --midi-list
 #    (équivalent système : aconnect -l  /  aseqdump -l)
 
@@ -908,6 +932,7 @@ cargo run -p holaf-ui -- --config ../config.json
 
 # 3. forcer un port pour une session (sans le mémoriser)
 cargo run -p holaf-ui -- --midi "MIDI Mix:MIDI Mix MIDI 1 24:0"
+#    (le nom complet, ou l'identité "MIDI Mix:MIDI Mix MIDI 1" : même port)
 
 # 4. vérifier le learn : clic sur le bouton MIDI d'un strip (ou clic droit)
 #    → "Learn Volume" → bouger le fader voulu → le bouton affiche "CC 19"
@@ -916,7 +941,10 @@ cargo run -p holaf-ui -- --midi "MIDI Mix:MIDI Mix MIDI 1 24:0"
 # 5. changer de contrôleur : menu du tray (icône) → "MIDI port..."
 
 # 6. débrancher/rebrancher : reconnexion automatique en 2 s, état dans la barre
-#    (`MIDI: <port> unavailable (...) - retrying every 2 s`)
+#    (`MIDI: "<identité>" absent - plug the controller in (looking for it every 2 s)`)
+#    et si le reboot a changé l'id client ALSA (`24:0` → `28:0`), le contrôleur est
+#    retrouvé par son identité : c'est le cas que l'ancienne comparaison exacte
+#    rendait définitif.
 ```
 
 Les mappings déjà présents dans `config.json` sont utilisés **sans

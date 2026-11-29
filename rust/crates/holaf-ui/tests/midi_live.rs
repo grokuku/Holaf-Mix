@@ -36,7 +36,10 @@
 //!    what makes a MIDI fader follow as fast as the mouse instead of waiting for
 //!    the next 40 ms vumeter tick.
 
-use holaf_ui::midi::{MidiMessage, MidiPort, MidiRuntime, MidiVirtualSource, RETRY_INTERVAL};
+use holaf_ui::midi::{
+    port_identity, MidiMessage, MidiPort, MidiRuntime, MidiVirtualSource, PortAttempt,
+    RETRY_INTERVAL,
+};
 
 /// Is there an ALSA sequencer to talk to?  `MidiPort::ports()` is the only honest
 /// answer: it is the same call the UI makes at startup.
@@ -85,13 +88,19 @@ fn opening_a_port_that_does_not_exist_is_an_error_not_a_panic() {
         error.contains("holaf-ui") || error.contains("no MIDI input"),
         "the message names the port or says why: {error}"
     );
-    // And the runtime keeps the wish, so the retry loop will pick it up when the
-    // controller comes back.
+    // And the runtime keeps the wish *as an identity*, so the retry loop will pick
+    // the controller up when it comes back — even under another ALSA client id.
     let mut runtime = MidiRuntime::new(Some("holaf-ui:no-such-controller 255:0".to_string()));
     let now = std::time::Instant::now();
-    assert!(runtime.attempt(now).is_some());
+    let ports = MidiPort::input_names().unwrap_or_default();
+    assert!(matches!(
+        runtime.attempt(&ports, now),
+        PortAttempt::Missed(_)
+    ));
     runtime.on_failed(error);
-    assert!(runtime.status_line().unwrap().contains("retrying"));
+    let line = runtime.status_line().unwrap();
+    assert!(!line.contains("retrying every"), "{line}");
+    assert_eq!(runtime.desired_identity(), Some("holaf-ui:no-such-controller"));
 }
 
 /// The full path with a **virtual** port: `MidiVirtualSource` creates an output
@@ -166,15 +175,27 @@ fn a_virtual_controller_drives_the_port() {
         velocity: 127,
     });
 
-    // The runtime reflects the real port.
+    // The runtime reflects the real port, by identity (what the config stores).
     let start = std::time::Instant::now();
-    let mut runtime = MidiRuntime::new(Some(name.clone()));
-    assert_eq!(runtime.attempt(start), Some(name.clone()));
+    let identity = port_identity(&name).identity.clone();
+    let ports = MidiPort::input_names().expect("the sequencer answers");
+    let mut runtime = MidiRuntime::new(Some(identity));
+    assert_eq!(
+        runtime.attempt(&ports, start),
+        PortAttempt::Open(name.clone())
+    );
     runtime.on_opened(&name);
     assert!(runtime.is_open());
-    assert_eq!(runtime.attempt(start + RETRY_INTERVAL), None, "still open");
+    assert_eq!(
+        runtime.attempt(&ports, start + RETRY_INTERVAL),
+        PortAttempt::Nothing,
+        "still open"
+    );
     runtime.on_lost("unplugged");
-    assert!(runtime.attempt(start + RETRY_INTERVAL * 2).is_some());
+    assert_eq!(
+        runtime.attempt(&ports, start + RETRY_INTERVAL * 2),
+        PortAttempt::Open(name.clone())
+    );
 }
 
 /// A message must wake the window: `open_with_wake` gives the reader thread the
@@ -221,4 +242,88 @@ fn a_message_wakes_the_ui_thread() {
         event,
         holaf_ui::midi::MidiEvent::Message(MidiMessage::Control { value: 64, .. })
     )));
+}
+
+/// The bug report, end to end on a real sequencer: the controller disappears and
+/// comes back under **another ALSA client id**, and the identity the config stores
+/// finds it again.
+///
+/// Skipped when the platform will not give the second instance a new id (the
+/// sequencer may reuse the freed one), because then the case under test does not
+/// exist — the identity match is asserted either way.
+#[test]
+fn a_controller_that_comes_back_under_another_client_id_is_found_again() {
+    if !sequencer_available() {
+        return;
+    }
+    let short_name = format!("holaf-ui-replug-{}", std::process::id());
+    let first = match MidiVirtualSource::create(&short_name) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!("SKIP: cannot create a virtual port ({err})");
+            return;
+        }
+    };
+    let first_name = first.alsa_name().to_string();
+    let identity = port_identity(&first_name).identity.clone();
+    println!("first appearance: {first_name:?}, identity {identity:?}");
+    let start = std::time::Instant::now();
+    // What `ui_rust.midi_port` holds after the first session: the identity.
+    let mut runtime = MidiRuntime::new(Some(identity.clone()));
+    let ports = MidiPort::input_names().expect("the sequencer answers");
+    assert_eq!(
+        runtime.attempt(&ports, start),
+        PortAttempt::Open(first_name.clone())
+    );
+    runtime.on_opened(&first_name);
+    assert!(runtime.is_open());
+
+    // Unplugged.
+    drop(first);
+    let mut vanished = false;
+    for _ in 0..40 {
+        if !MidiPort::input_names()
+            .unwrap_or_default()
+            .iter()
+            .any(|name| port_identity(name).full == port_identity(&first_name).full)
+        {
+            vanished = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !vanished {
+        eprintln!("SKIP: the virtual port did not disappear from the list");
+        return;
+    }
+    runtime.on_lost("unplugged");
+    let ports = MidiPort::input_names().unwrap_or_default();
+    assert!(
+        matches!(
+            runtime.attempt(&ports, start + RETRY_INTERVAL),
+            PortAttempt::Missed(_)
+        ),
+        "an absent controller is looked for, not re-opened"
+    );
+
+    // Plugged back in: same box, same identity, new client id.
+    let second = MidiVirtualSource::create(&short_name).expect("the virtual port comes back");
+    let second_name = second.alsa_name().to_string();
+    println!("second appearance: {second_name:?}");
+    assert_eq!(
+        port_identity(&second_name).identity,
+        identity,
+        "the identity is what survives"
+    );
+    if port_identity(&second_name).ids == port_identity(&first_name).ids {
+        eprintln!("note: the sequencer reused the same client id, the id change is not exercised");
+    }
+    let ports = MidiPort::input_names().unwrap_or_default();
+    assert_eq!(
+        runtime.attempt(&ports, start + RETRY_INTERVAL * 2),
+        PortAttempt::Open(second_name.clone())
+    );
+    runtime.on_opened(&second_name);
+    assert!(runtime.is_open());
+    assert_eq!(runtime.desired_identity(), Some(identity.as_str()));
 }
