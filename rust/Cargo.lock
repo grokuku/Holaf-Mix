@@ -1851,6 +1851,7 @@ dependencies = [
  "env_logger",
  "holaf-core",
  "indexmap",
+ "libc",
  "log",
  "pipewire",
  "serde",
@@ -1874,6 +1875,7 @@ dependencies = [
  "midir",
  "serde",
  "serde_json",
+ "signal-hook",
  "tray-icon",
  "zbus",
 ]

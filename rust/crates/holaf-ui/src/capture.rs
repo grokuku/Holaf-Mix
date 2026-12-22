@@ -242,13 +242,16 @@ impl ProbeOutput {
 /// `None` means “could not spawn it, or it did not answer in time”: the caller
 /// treats both the same way (the probe is a convenience, never the diagnosis).
 pub fn recorder_probe_output(recorder: &str, arg: &str, timeout: Duration) -> Option<ProbeOutput> {
-    let mut child = Command::new(recorder)
+    let mut command = Command::new(recorder);
+    command
         .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    // A probe child outliving a `SIGKILL`ed app would be a `pw-cat` nobody asked
+    // for (this one streams for ever when the recorder is a wrapper).
+    holaf_pw::sys::die_with_parent(&mut command);
+    let mut child = command.spawn().ok()?;
     // Poll for the exit: `output()` would block on a recorder that streams for
     // ever (a wrapper that ignores the argument).
     let deadline = Instant::now() + timeout;
@@ -836,14 +839,22 @@ fn spawn_stream(
         "-".to_string(),
     ]);
     let command_line = render_command(recorder, &args);
-    let mut child = Command::new(recorder)
+    let mut command = Command::new(recorder);
+    command
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         // Kept, and drained into the log: a `pw-cat` that cannot open its
         // target says so on stderr, and swallowing it is how a broken meter
         // became invisible.
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Die with the parent: a meter child that survives the app (an OOM kill, a
+    // `kill -9`, a crash — cases where no teardown runs) keeps its PipeWire
+    // stream open and holds the machine's shutdown.  This runs on the engine
+    // thread, which lives as long as the bridge does, so the death signal means
+    // exactly "the app left".
+    holaf_pw::sys::die_with_parent(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|err| {
             // “No such file or directory” here means `pw-cat` is **not

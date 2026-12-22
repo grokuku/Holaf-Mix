@@ -49,6 +49,15 @@ struct HolafApp {
     /// answered `Hide` (a tray exists and the preference is on) and the app went
     /// back to the tray instead of quitting.
     quitting: bool,
+    /// When the user last did something **in this window** (mouse, keyboard,
+    /// tray menu, MIDI controller).
+    ///
+    /// It tells a click on the X button from the close request a logout sends
+    /// ([`holaf_ui::session`]): a click is a gesture from *now* (so the window
+    /// goes to the tray, the wanted behaviour), a compositor-issued close at
+    /// logout arrives long after the last gesture (so the app quits instead of
+    /// holding the machine's shutdown).
+    last_gesture: std::time::Instant,
     /// The MIDI controller this window drives (`--features midi` only).
     #[cfg(feature = "midi")]
     midi: MidiDevice,
@@ -147,11 +156,19 @@ impl HolafApp {
             state.theme.name,
             state.engine
         );
+        // `SIGTERM`/`SIGINT`/`SIGHUP` → the same clean exit the tray's Quit entry
+        // runs (see `holaf_ui::signals`).  Installed as early as possible (the
+        // engine thread is already running) so a `kill` during start-up is
+        // honoured too; a failure is a warning, never a reason to refuse to run.
+        if let Err(err) = holaf_ui::signals::install(&cc.egui_ctx) {
+            log::warn!("ui: cannot install the signal handlers: {err}");
+        }
         Self {
             state,
             frames: 0,
             window_visible: true,
             quitting: false,
+            last_gesture: std::time::Instant::now(),
             #[cfg(feature = "midi")]
             midi,
         }
@@ -181,6 +198,15 @@ impl eframe::App for HolafApp {
                 self.state.theme.name
             );
         }
+        // A gesture in this window is what makes a close request "the user
+        // closed the window" rather than "the session is ending".
+        if ui.ctx().input(|input| !input.events.is_empty()) {
+            self.last_gesture = std::time::Instant::now();
+        }
+        // A signal comes **before** the close request it causes: setting
+        // `quitting` here is what keeps `intercept_close` from answering it with
+        // "hide to the tray".
+        self.handle_signal_quit(ui.ctx());
         // The close button: hide (and stay alive in the tray) only when a tray
         // icon is actually there; otherwise let the window close and the app exit
         // (`on_exit` → `shutdown`).  This is the Qt `closeEvent` rule.
@@ -208,9 +234,21 @@ impl HolafApp {
         if !requested {
             return;
         }
-        // `quitting` is the tray's Quit entry: it always means "quit", even
-        // when closing the window would only hide it (`close_action_with`).
-        match self.state.close_action(self.quitting) {
+        // Is this close the *session* leaving?  The compositor's
+        // `xdg_toplevel.close` at logout is the very same event as a click on the
+        // X (`holaf_ui::session`), and answering it with "hide to the tray" is
+        // what made the machine wait for its timeout at every shutdown.
+        let session_ending = holaf_ui::session::close_without_gesture(
+            self.last_gesture.elapsed(),
+            holaf_ui::session::system_shutdown(),
+        );
+        // `quitting` is the tray's Quit entry (or a signal): it always means
+        // "quit", even when closing the window would only hide it
+        // (`close_action_with_session`).
+        match self
+            .state
+            .close_action_with_session(self.quitting, session_ending)
+        {
             holaf_ui::tray::CloseAction::Hide => {
                 log::info!("ui: close requested - hiding to the tray");
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -223,7 +261,9 @@ impl HolafApp {
                 log::info!(
                     "ui: close requested - quitting ({})",
                     if self.quitting {
-                        "tray Quit"
+                        "tray Quit or signal"
+                    } else if session_ending {
+                        "the session is ending"
                     } else if holaf_ui::tray::available() {
                         "ui_rust.tray_hide_on_close is off"
                     } else {
@@ -234,6 +274,23 @@ impl HolafApp {
         }
     }
 
+    /// A signal (`SIGTERM`/`SIGINT`/`SIGHUP`) means "leave now" — the same thing
+    /// the tray's Quit entry means, so it is handled the same way: the close
+    /// request that follows must not be turned into "hide to the tray", and the
+    /// wait for it must not be open-ended (a wedged engine must not hold the
+    /// machine's shutdown).
+    fn handle_signal_quit(&mut self, ctx: &egui::Context) {
+        if self.quitting || !holaf_ui::signals::quit_requested() {
+            return;
+        }
+        log::info!("signal: quitting");
+        self.quitting = true;
+        // The signal thread already asked the viewport to close; sending it
+        // again here is harmless and covers the case where the first one was
+        // consumed by a frame that ran before `quitting` was set.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     /// Dispatch the system tray's events (feature `tray`; a no-op otherwise).
     ///
     /// Polled once per frame from the UI thread — `muda`'s channel is `Send`, so
@@ -242,6 +299,9 @@ impl HolafApp {
     /// "Restart audio engine", the close button, show/hide).
     fn pump_tray(&mut self, ctx: &egui::Context) {
         for event in holaf_ui::tray::poll() {
+            // A tray click is the user, in this app: it resets the "is this a
+            // session close?" clock like any other gesture.
+            self.last_gesture = std::time::Instant::now();
             match event {
                 holaf_ui::tray::TrayEvent::ToggleWindow => {
                     self.window_visible = !self.window_visible;
@@ -319,6 +379,7 @@ impl HolafApp {
                 // repaint **now** instead of waiting for the next 40 ms meter
                 // tick, otherwise a knob sweep is drawn in 40 ms steps and feels
                 // "saccadé" while the mouse stays smooth.
+                self.last_gesture = std::time::Instant::now();
                 ctx.request_repaint();
             }
         }
@@ -801,6 +862,13 @@ fn main() -> ExitCode {
     // `available()` stays `false`, so closing the window quits — the safe
     // fallback on a bare Wayland session with no tray host.
     holaf_ui::tray::install();
+    // Listen for the session's own shutdown signal (logind's
+    // `PrepareForShutdown`, feature `tray`): the compositor's close request at a
+    // logout is indistinguishable from the X button, and answering it with "hide
+    // to the tray" holds the machine's shutdown.  Never blocks, never fails hard
+    // — without a system bus the gesture heuristic in `intercept_close` takes
+    // over.
+    holaf_ui::session::install();
     log::info!(
         "ui: always_on_top={}, tray={}",
         state.always_on_top,

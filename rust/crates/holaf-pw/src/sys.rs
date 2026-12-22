@@ -62,6 +62,51 @@ use pipewire as pw;
 use pw::sys as pw_sys;
 use thiserror::Error;
 
+/// Make the next child a child `command` spawns **die with its parent**
+/// (`prctl(PR_SET_PDEATHSIG, SIGKILL)`).
+///
+/// The app's teardown (`AppState::shutdown` → `capture.stop_all()` → FX host
+/// `shutdown`) is the normal way children go away, but it only runs when the
+/// process has a chance to react: a `SIGKILL`, an OOM kill or a crash leaves
+/// the child to be reparented to init and to keep running.  A surviving
+/// `pw-cat --record` holds its PipeWire stream (and so the graph) open, and a
+/// surviving `holafd --fx-host` keeps the filter-chains loaded — the machine
+/// then waits on them at shutdown.
+///
+/// # Linux, and tied to the *thread*
+///
+/// `PR_SET_PDEATHSIG` fires when the **thread** that called `fork` exits, not
+/// when the process does (see `prctl(2)`).  Every spawn point here therefore
+/// runs on a long-lived thread: the engine thread for the meters, the backend
+/// worker thread for the FX host.  A short-lived probe child (`--help`,
+/// `--version`, 500 ms budget) may go at any time, which is harmless.
+///
+/// The kernel clears the death signal across `execve`, so the `pre_exec` hook
+/// below re-arms it in the forked child, right before the program replaces the
+/// child's image.
+pub fn die_with_parent(command: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // SAFETY: `pre_exec` runs between `fork` and `exec`, where only
+        // async-signal-safe calls are allowed.  `prctl(2)` is a raw syscall
+        // wrapper and nothing else happens in this closure.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    // Other platforms have no such guarantee: the child is only reaped by the
+    // ordinary teardown path.
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+}
+
 /// Interface type string of the context default core, as expected by
 /// `pw_context_set_object(context, PW_TYPE_INTERFACE_Core, core)`.
 const PW_TYPE_INTERFACE_CORE: &[u8] = b"PipeWire:Interface:Core\0";
@@ -243,6 +288,20 @@ pub unsafe fn get_context_core(context: &pw::context::Context) -> *mut pw_sys::p
 mod tests {
     use super::*;
 
+    /// Is `pid` a **live** process?  A zombie (killed, not reaped by init yet —
+    /// the case in a container whose PID 1 does not reap) is *not* alive, and
+    /// checking `/proc/<pid>` alone would confuse the two.
+    fn alive(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(text) => text
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next())
+                .map(|state| state != 'Z')
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
     #[test]
     fn interface_core_string_is_nul_terminated() {
         // SAFETY: PW_TYPE_INTERFACE_CORE is a static NUL-terminated literal.
@@ -258,5 +317,94 @@ mod tests {
             message: "y".into(),
         };
         assert!(format!("{e:?}").contains("LoadModuleFailed"));
+    }
+
+    /// The `SIGKILL` case (an OOM kill, `kill -9`): the teardown never runs, so
+    /// the child must die with its parent anyway.
+    ///
+    /// The test re-executes itself as a **middle** process (a test binary
+    /// cannot `kill -9` the process running the suite): that middle process
+    /// spawns `sleep 60` through [`super::die_with_parent`], publishes the
+    /// pid, and waits to be killed.  Once it is `SIGKILL`ed the grandchild must
+    /// be gone — no `pw-cat`, no `holafd --fx-host` surviving as an orphan.
+    ///
+    /// The pid travels through a **file**, not stdout: the middle process is a
+    /// libtest binary, which writes `test <name> ... ` without a newline, so a
+    /// line-oriented reader would see our own line glued to it and never match
+    /// (that mistake hung this test).
+    #[test]
+    fn children_die_with_parent() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const MARKER: &str = "HOLAF_PDEATHSIG_CHILD";
+        const PIDFILE: &str = "HOLAF_PDEATHSIG_PIDFILE";
+        const NAME: &str = "sys::tests::children_die_with_parent";
+
+        if std::env::var_os(MARKER).is_some() {
+            // Middle process: arm the death signal, hand the pid over, wait to
+            // be killed.  Bounded, so a parent that dies before killing us does
+            // not leave a sleeper behind.
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("60");
+            super::die_with_parent(&mut cmd);
+            let child = cmd.spawn().expect("spawn the grandchild");
+            let pidfile = std::env::var(PIDFILE).expect("the parent passes the pid file");
+            std::fs::write(&pidfile, child.id().to_string()).expect("publish the pid");
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            std::process::exit(2);
+        }
+
+        let exe = std::env::current_exe().expect("current exe");
+        let pidfile = std::env::temp_dir().join(format!(
+            "holaf-pdeathsig-{}.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pidfile);
+        let mut middle = Command::new(exe)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(MARKER, "1")
+            .env(PIDFILE, &pidfile)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the middle process");
+        let started = Instant::now();
+        let mut grandchild = None;
+        while Instant::now() - started < Duration::from_secs(20) {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    grandchild = Some(pid);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let grandchild = match grandchild {
+            Some(pid) => pid,
+            None => {
+                let _ = middle.kill();
+                let _ = middle.wait();
+                panic!("the middle process never published the grandchild pid");
+            }
+        };
+        assert!(alive(grandchild), "the grandchild runs while its parent lives");
+
+        // SIGKILL: no signal handler, no `on_exit`, no teardown of any kind.
+        let started = Instant::now();
+        let _ = middle.kill();
+        let _ = middle.wait();
+        let deadline = started + Duration::from_secs(1);
+        while alive(grandchild) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !alive(grandchild),
+            "grandchild {grandchild} survived its parent (measured {:.0} ms)",
+            started.elapsed().as_millis()
+        );
+        let _ = std::fs::remove_file(&pidfile);
     }
 }

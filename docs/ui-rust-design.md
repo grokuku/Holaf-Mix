@@ -1101,6 +1101,10 @@ quitter » est vérifié en premier.
 `menu_action(id)` est une fonction pure : un id inconnu (menu d'une autre app,
 entrée future) est **ignoré**, jamais mal routé.
 
+> Depuis le 2026-12-22, « quitter » ne dépend plus seulement de la préférence :
+> une demande de fermeture **émise par la session** (déconnexion, extinction)
+> quitte toujours, même quand la croix cache dans le tray.  Voir §10septies.
+
 ### 10quater.4 L'icône est générée, pas chargée
 
 `tray::icon_rgba(size) -> (Vec<u8>, u32, u32)` dessine l'icône **pixel par
@@ -1499,6 +1503,158 @@ barre » : 0.7 × 0.03 ≠ −30 dB).  Le rapport de diagnostic imprime le facte
 un facteur absent sur un strip qui devrait en avoir un (strip traité comme bus),
 ou un VU trop bas si un futur moteur rend un monitor de device post-fader
 (double atténuation).
+
+---
+
+## 10septies. « Holaf-Mix bloque l'extinction de l'ordinateur » (2026-12-22)
+
+Rapport utilisateur (CachyOS/Arch, Wayland/KDE, PipeWire 1.6.11) : *« quand
+j'éteins mon ordi, Holaf-Mix ne se coupe pas et bloque l'extinction »*.  Le
+même utilisateur avait demandé, le 2026-11-15, que **la croix cache dans le
+tray** — ce comportement est **conservé**, seul l'arrêt de session quitte.
+
+Trois causes, mesurées sur le banc headless :
+
+| # | Cause (mesurée) | Ce qu'elle produit |
+|---|---|---|
+| H1 | `main.rs::HolafApp::intercept_close` répondait `CloseAction::Hide` à **tout** `close_requested` | à la déconnexion, KWin envoie le **même** `xdg_toplevel.close` qu'un clic sur la croix : l'app se cachait dans le tray et **survivait** à la session.  systemd attend alors `DefaultTimeoutStopSec` (**90 s**) avant de tuer le processus |
+| H2 | la crate `holaf-ui` **n'installait aucun handler de signal** (contrairement à `holafd`, `install_signal_handlers`) | `SIGTERM`/`SIGINT` (fin de session, `systemctl --user stop`, `kill`) tuaient le processus net : ni `on_exit`, ni `AppState::shutdown()`, donc **ni `capture.stop_all()` ni l'arrêt du FX host**, et la config n'était jamais vidée.  Mesuré avant le correctif : sortie en **23 ms, code 143**, aucune ligne `engine: shutting down`, et **2 `pw-cat` + 2 `holafd --fx-host` encore vivants** après |
+| H6 | tout le budget d'arrêt était **non borné** | `EngineBridge::stop` faisait un `handle.join()` nu, `PipeWireBackend::stop` attendait `REQUEST_TIMEOUT` (**120 s**) sur `EngineOp::Stop`, `PipeWireBackend::shutdown` 30 s, `FxHostClient::shutdown` 3 s : un backend bloqué tenait la machine bien au-delà des 90 s de systemd |
+
+### 10septies.1 Les quatre axes du correctif
+
+**A. Quitter sur signal** — `src/signals.rs` (dépendance `signal-hook`, celle que
+`holafd` utilise déjà ; `default-features = false, features = ["iterator"]`).
+`install(&egui::Context)` arme `SIGTERM`/`SIGINT`/`SIGHUP` et lance un thread qui,
+au **premier** signal, met `quit_requested()` à vrai, appelle
+`Context::request_repaint()` + `ViewportCommand::Close` et démarre un
+**watchdog** (`WATCHDOG` = 3 s) qui fait `exit(128 + signal)` si l'app est encore
+là.  Un **deuxième** signal sort immédiatement (`exit(143)` pour `SIGTERM`, la
+convention du shell).  La coquille lit `signals::quit_requested()` à chaque
+image (`HolafApp::handle_signal_quit`) : elle met `quitting = true` **avant** que
+la demande de fermeture n'arrive, sinon `intercept_close` la retransformerait en
+« cacher dans le tray ».
+
+**B. Ne pas cacher sur une fermeture demandée par la session** —
+`src/session.rs` + `tray::close_action_for(explicit_quit, session_ending, …)`
+(`AppState::close_action_with_session`).  `session_ending` vient de deux sources
+indépendantes, ORées dans `session::close_without_gesture(idle, logind)` :
+
+1. **logind** : `session::install()` (feature `tray`, où `zbus` est déjà lié)
+   ouvre une connexion **système** et s'abonne à
+   `org.freedesktop.login1.Manager.PrepareForShutdown` sur
+   `/org/freedesktop/login1`.  Le booléen alimente `system_shutdown()`.  C'est le
+   signal autoritaire : logind l'émet dès qu'une extinction/redémarrage est
+   *programmé*, donc **avant** la demande de fermeture du compositeur ;
+   `PrepareForShutdown(false)` (extinction annulée) l'efface.  Corps illisible →
+   traité comme `true` : une machine qui s'éteint, c'est le cas qui doit gagner ;
+2. **heuristique de gestuelle** (aucun bus requis, donc elle couvre aussi la CI,
+   un conteneur et une **déconnexion Plasma** où logind n'émet rien) :
+   `USER_IDLE_WINDOW` = **5 s**.  `HolafApp::last_gesture` est remis à `Instant::now()`
+   à chaque événement d'entrée d'egui (y compris `PointerGone`, émis quand le
+   pointeur quitte la surface pour rejoindre la barre de titre — le geste même du
+   clic sur la croix), à chaque clic du menu du tray et à chaque message MIDI.
+   Une fermeture qui arrive **plus de 5 s** après le dernier geste n'est pas un
+   clic sur la croix, c'est le compositeur → **quitter**.
+
+**Ce que la règle ne casse pas** : un clic sur la croix est un geste de
+*maintenant* (`last_gesture` est rafraîchi dans la même image, avant
+`intercept_close`) → `session_ending == false` → `Hide` si (et seulement si) un
+tray existe **et** `ui_rust.tray_hide_on_close`.  Sans tray réel, la fermeture
+quitte comme avant.  Limite assumée : une fenêtre laissée **sans aucune
+interaction pendant plus de 5 s** puis fermée par la croix quitte au lieu de se
+cacher ; 5 s est le compromis entre « un humain vient de cliquer » et « la
+déconnexion arrive après un passage dans le menu Plasma ».  Le remède durable
+serait un signal de session explicite côté compositeur — non normalisé sous
+Wayland.
+
+**C. Tout borner à moins de 2 s** :
+
+| Étage | Avant | Après | Où |
+|---|---|---|---|
+| attente du thread moteur | `handle.join()` sans borne | canal `done` + `recv_timeout` **1500 ms** puis détachement | `bridge.rs::ENGINE_STOP_TIMEOUT`, `EngineBridge::stop` |
+| op `Stop` du worker PipeWire | `REQUEST_TIMEOUT` **120 s** | `STOP_TIMEOUT` **1 s** | `holaf-pw/src/backend.rs::STOP_TIMEOUT`, `PipeWireBackend::stop` |
+| arrêt du worker PipeWire | `recv_timeout(30 s)` + `join()` | **1 s** puis détachement | `PipeWireBackend::shutdown` |
+| arrêt du FX host | `stop` (10 s) + **3 s** d'attente | **800 ms** au total (400 ms pour le `stop`, puis `kill`), enfant mort vérifié | `fxhost/client.rs::HOST_STOP_TIMEOUT` |
+| durée totale | non mesurée | journalisée (`engine: shutdown complete in N ms`) | `app.rs::AppState::shutdown` |
+
+**D. Les enfants meurent avec le parent** — `holaf_pw::sys::die_with_parent(&mut
+Command)` arme `prctl(PR_SET_PDEATHSIG, SIGKILL)` dans le `pre_exec` de l'enfant.
+Appliqué au **FX host** (`fxhost/client.rs`) et aux **`pw-cat`** (`capture.rs`,
+`spawn_stream` et `recorder_probe_output`).  C'est le filet des cas où **aucun**
+teardown ne tourne : `SIGKILL`, OOM, crash.  Deux détails qui comptent :
+`PDEATHSIG` se déclenche quand le **thread** qui a forké meurt (les deux points de
+fork vivent sur des threads durables — le thread moteur et le worker PipeWire),
+et le noyau l'efface à l'`execve`, d'où le `pre_exec` (et non un `prctl` avant le
+`spawn`).
+
+### 10septies.2 Mesures (banc headless, binaire debug)
+
+Même protocole avant/après : fenêtre **réelle** dans un weston headless
+(`weston --backend=headless-backend.so --socket=wayland-holaf --shell=kiosk-shell.so`,
+`__EGL_VENDOR_LIBRARY_FILENAMES` vers mesa), un strip, `SIGTERM` au processus.
+
+| | avant | après |
+|---|---|---|
+| code de sortie | **143** (tué net) | **0** (sortie propre) |
+| durée | 23 ms, **sans** `engine: shutting down` | **876 ms** au total, `engine: shutdown complete in 344 ms` |
+| `pw-cat` orphelins | **2** | **0** |
+| `holafd --fx-host` orphelins | **2** | **0** |
+
+
+Le journal d'une extinction ressemble désormais à :
+
+```
+INFO holaf_ui::signals] signal: SIGTERM received - quitting
+INFO holaf_ui::app] engine: shutting down
+INFO holaf_pw::fxhost::host] fx-host: mainloop stopped
+INFO holaf_ui::bridge::pw] engine: stopped
+INFO holaf_ui::app] engine: shutdown complete in 344 ms
+```
+
+### 10septies.3 Tests
+
+| Test | Ce qu'il fixe |
+|---|---|
+| `signals::tests::sigterm_asks_the_app_to_quit_within_200ms` | premier `SIGTERM` vu en moins de 200 ms, `install` idempotent (ré-exécution du binaire de test : un signal levé dans le processus de test tuerait toute la suite au bout du watchdog) |
+| `signals::tests::a_second_signal_exits_hard` | deuxième signal → `exit(143)` **avant** le watchdog (3 s) |
+| `session::tests::a_close_with_no_recent_gesture_is_a_session_close` | la règle pure : geste récent → `Hide`, inactivité ou logind → `Quit` |
+| `session::tests::the_listener_install_never_fails_without_a_system_bus` | `install()` sans bus système : une ligne de log, jamais un blocage |
+| `tray::tests::a_session_close_quits_even_when_closing_hides` | `close_action_for` : `Quit` sur fermeture de session, `Hide` au clic |
+| `app::tests::system_close_quits` | la même règle, du côté d'`AppState` (avec `tray_hide_on_close: true`) |
+| `bridge::tests::shutdown_is_bounded` | backend qui ne répond **jamais** à `Shutdown` : `shutdown()` rend la main en **< 2 s** (avant : 30 s) |
+| `bridge::tests::a_cooperative_engine_is_joined` | le détachement ne transforme pas un arrêt propre en course |
+| `fxhost::client::tests::fx_host_stop_is_bounded` | hôte sourd à son tube et à son EOF : `shutdown` en **< 1 s** et pid **mort** |
+| `sys::tests::children_die_with_parent` | `SIGKILL` du parent → l'enfant meurt (`PDEATHSIG`) |
+| `tests/engine_live.rs::no_pw_cat_after_quit` | **bout en bout** : vraie fenêtre + `kill -TERM` → sortie propre en < 2 s, `engine: shutting down` **et** `shutdown complete in`, **aucun** `pw-cat`/`fx-host` survivant.  Il **saute** (bruyamment) sans `WAYLAND_DISPLAY` : c'est pourquoi il n'est pas dans l'étape CI, qui n'a pas de compositeur |
+
+La CI (`.github/workflows/build.yml`, étape « SIGTERM on holaf-ui ») fait tourner
+les tests d'arrêt qui n'ont besoin **ni** d'écran **ni** de PipeWire et vérifie
+leur **nombre** (7 dans `holaf-ui`, 2 dans `holaf-pw`, 2 avec la feature `tray`) :
+un refactor qui les ferait disparaître casserait le job.
+
+### 10septies.4 À vérifier sur la machine de l'utilisateur
+
+1. **Extinction** : éteindre la machine (ou `systemctl --user stop` sur l'unité de
+   l'app) ; Holaf-Mix doit disparaître **tout de suite**, et l'extinction ne plus
+   attendre 90 s.  Le journal de la session doit montrer la ligne
+   `signal: SIGTERM received - quitting` suivie de `engine: shutdown complete in
+   N ms` :
+
+   ```bash
+   journalctl --user -b -1 | grep -i holaf-ui        # session précédente
+   journalctl --user -b    | grep -i holaf-ui | tail # session courante
+   ```
+
+2. **Aucun orphelin** après l'extinction (ou juste après un `kill -TERM` de test) :
+   `pgrep -a pw-cat; pgrep -a 'holafd --fx-host'` ne doit rien renvoyer.
+3. **La croix cache toujours** : cliquer sur le X → la fenêtre va dans le tray et
+   l'app reste vivante (journal : `ui: close requested - hiding to the tray`).
+   C'est le comportement voulu ; il ne change que si la session se termine.
+4. **Déconnexion Plasma** : l'app doit quitter pendant la déconnexion (journal :
+   `close requested - quitting (the session is ending)` ou
+   `signal: SIGTERM received`), même sans extinction système.
+5. **Icône du tray** : « Quit » quitte toujours, comme avant.
 
 ---
 

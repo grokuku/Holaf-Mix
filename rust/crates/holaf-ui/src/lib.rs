@@ -55,6 +55,8 @@ pub mod menus;
 pub mod meters;
 pub mod midi;
 pub mod raster;
+pub mod session;
+pub mod signals;
 pub mod theme;
 pub mod tray;
 pub mod views;

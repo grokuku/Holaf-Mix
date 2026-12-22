@@ -78,6 +78,18 @@ use crate::live::MonoDownmix;
 /// can take a few seconds each.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long **tearing the graph down** may take (`Backend::stop`), and how long
+/// the worker thread is given to leave afterwards
+/// ([`PipeWireBackend::shutdown`]).
+///
+/// Deliberately tiny next to [`REQUEST_TIMEOUT`], and it is the *same* budget
+/// for both: this is the time the process spends not letting the machine go
+/// down (a logout/shutdown sends `SIGTERM`, and systemd kills what does not
+/// leave after `DefaultTimeoutStopSec`).  A graph teardown that needs more than
+/// a second is a stuck daemon, and being killed is the better outcome: the
+/// child processes die with us anyway (`crate::sys::die_with_parent`).
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Idle mainloop iteration budget of the worker thread (see [`worker_loop`]).
 ///
 /// While this process hosts at least one filter-chain, the worker never blocks
@@ -207,14 +219,31 @@ impl PipeWireBackend {
     }
 
     /// Ask the worker to tear the graph down and exit (used by `stop`/`Drop`).
+    ///
+    /// Bounded twice over: [`STOP_TIMEOUT`] for the worker to acknowledge, then
+    /// the same budget for the join — a worker wedged inside PipeWire must not
+    /// hold the *process's* exit (the 30 s it used to wait here is longer than
+    /// the whole stop budget of the app).
     fn shutdown(&mut self) {
         if let Some(worker) = self.worker.take() {
             let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), BackendError>>(1);
+            let started = std::time::Instant::now();
             let _ = self.tx.send(WorkerMsg::Quit { reply: reply_tx });
-            // Best-effort: wait a bounded time for the worker to finish, then
-            // detach (the process may be exiting anyway).
-            let _ = reply_rx.recv_timeout(Duration::from_secs(30));
-            let _ = worker.join();
+            match reply_rx.recv_timeout(STOP_TIMEOUT) {
+                Ok(_) => {
+                    // The reply is the last thing the worker does before
+                    // leaving its loop: joining now cannot block.
+                    let _ = worker.join();
+                    log::debug!(
+                        "pipewire: worker stopped in {} ms",
+                        started.elapsed().as_millis()
+                    );
+                }
+                Err(_) => log::warn!(
+                    "pipewire: the worker did not stop within {} ms - detaching it",
+                    STOP_TIMEOUT.as_millis()
+                ),
+            }
         }
         self.connected = false;
     }
@@ -348,13 +377,15 @@ impl Backend for PipeWireBackend {
     }
 
     fn stop(&mut self) -> Result<(), BackendError> {
-        // Ask the engine to tear down the graph, then stop the worker.
+        // Ask the engine to tear down the graph, then stop the worker.  The
+        // budget is [`STOP_TIMEOUT`], **not** [`REQUEST_TIMEOUT`]: a `stop` that
+        // waits two minutes is a stop that holds the machine's shutdown.
         let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<Value, BackendError>>(1);
         let op = EngineOp::Stop;
         self.tx
             .send(WorkerMsg::Op { op, reply: reply_tx })
             .map_err(|_| backend_down())?;
-        match reply_rx.recv_timeout(REQUEST_TIMEOUT) {
+        match reply_rx.recv_timeout(STOP_TIMEOUT) {
             Ok(r) => r.map(|_| ()),
             Err(RecvTimeoutError::Timeout) => Err(backend_timeout("engine.stop")),
             Err(RecvTimeoutError::Disconnected) => Err(backend_down()),

@@ -327,6 +327,67 @@ jobs:
           fi
           echo "  OK   the ksni tray registered on a real session bus and published its menu"
 
+      - name: "SIGTERM on holaf-ui — the exit path is bounded (no shutdown block)"
+        # The user report: *« quand j'éteins mon ordi, Holaf-Mix ne se coupe pas et
+        # bloque l'extinction »*.  Three things made it happen and this step keeps
+        # them fixed:
+        #
+        #   1. holaf-ui installed **no** signal handler, so `SIGTERM` (what a logout
+        #      and `systemctl --user stop` send) killed the process where it stood:
+        #      no `on_exit`, no `AppState::shutdown`, meter `pw-cat` children and the
+        #      FX host left behind.  `src/signals.rs` now turns the first signal into
+        #      the ordinary exit and a second one (or a 3 s watchdog) into `exit(143)`;
+        #   2. a close request sent by the **session** (KWin's `xdg_toplevel.close` at
+        #      logout) was answered with "hide to the tray", so the session waited for
+        #      its timeout.  `src/session.rs` (logind `PrepareForShutdown` + the
+        #      no-recent-gesture rule) makes that close a real quit while a click on
+        #      the X still hides to the tray (`ui_rust.tray_hide_on_close`);
+        #   3. the teardown itself was unbounded: an engine join without timeout, a
+        #      120 s PipeWire `Stop`, a 3 s FX host.  Every wait now has a budget
+        #      (1.5 s / 1 s / 0.8 s) and every child dies with its parent
+        #      (`PR_SET_PDEATHSIG`, `holaf_pw::sys::die_with_parent`).
+        #
+        # Everything below runs WITHOUT a display or a PipeWire daemon (that is why
+        # the end-to-end measurement, `tests/engine_live.rs::no_pw_cat_after_quit`,
+        # is not here: it opens a real window and therefore needs a compositor —
+        # see docs/ui-rust-design.md §10septies for the bench recipe).  The counts
+        # are asserted so that a refactor cannot silently drop these tests, the way
+        # `tests/tray_live.rs` above is guarded.
+        run: |
+          set -euo pipefail
+          cd rust
+
+          # The bounded waits, the signal handlers and the session rule —
+          # holaf-ui's 7 tests and holaf-pw's 2 (the FX host stop and the
+          # `PR_SET_PDEATHSIG` proof).
+          log="$(cargo test --locked -p holaf-ui --lib -- \
+                   signals:: session:: shutdown_is_bounded \
+                   a_cooperative_engine_is_joined system_close_quits 2>&1)"
+          echo "$log"
+          if ! grep -qE '^test result: ok\. 7 passed' <<<"$log"; then
+            echo "::error::expected 7 executed exit-path tests in holaf-ui (signals, session, bounded stop, session close)"
+            exit 1
+          fi
+
+          log="$(cargo test --locked -p holaf-pw --lib -- \
+                   fx_host_stop_is_bounded children_die_with_parent 2>&1)"
+          echo "$log"
+          if ! grep -qE '^test result: ok\. 2 passed' <<<"$log"; then
+            echo "::error::expected 2 executed exit-path tests in holaf-pw (bounded FX host stop, children die with parent)"
+            exit 1
+          fi
+
+          # With the `tray` feature, the session-close rule itself: a close the
+          # session sent quits even when closing the window would hide it.
+          log="$(cargo test --locked -p holaf-ui --features tray --lib -- \
+                   system_close_quits a_session_close_quits 2>&1)"
+          echo "$log"
+          if ! grep -qE '^test result: ok\. 2 passed' <<<"$log"; then
+            echo "::error::expected the 2 session-close tests (app + tray policy) to run with the tray feature"
+            exit 1
+          fi
+          echo "  OK   the exit path is bounded: signals, session close, engine/FX-host/capture teardown"
+
       # ------------------------------------------------------------------
       # 3. Build + package (icons + the three release binaries + tarball)
       # ------------------------------------------------------------------

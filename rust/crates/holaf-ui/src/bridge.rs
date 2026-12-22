@@ -59,6 +59,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -216,11 +217,26 @@ impl EngineStatus {
     }
 }
 
+/// How long the engine thread may take to leave after `EngineCommand::Shutdown`
+/// before the bridge detaches it.
+///
+/// The whole `shutdown` path (`EngineBridge::shutdown`) used to end in a
+/// bare `handle.join()`, so a wedged backend held the app — and with it the
+/// machine's shutdown (systemd kills only after `DefaultTimeoutStopSec`, 90 s).
+/// The engine's own teardown is bounded to ~1 s (the PipeWire worker 1 s, the FX
+/// host 0.8 s, the capture children `kill` + `wait`); 1.5 s is that budget plus
+/// room, and it is what the shell's signal watchdog (`signals::WATCHDOG`, 3 s)
+/// gives us before it ends the process itself.
+pub const ENGINE_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// Handle to the engine thread.  Dropping it shuts the thread down.
 pub struct EngineBridge {
     commands: Sender<EngineCommand>,
     events: Receiver<EngineEvent>,
     handle: Option<JoinHandle<()>>,
+    /// Sent by the engine thread as its very last act, so `stop` can wait for
+    /// it with a timeout instead of joining blindly.
+    done: Option<Receiver<()>>,
     levels: Arc<Mutex<HashMap<String, [f32; 2]>>>,
     meters: Option<MeterBoard>,
     /// The capture children's own status, shared with the diagnostic report
@@ -327,6 +343,10 @@ impl EngineBridge {
         let thread_levels = Arc::clone(&levels);
         let status = Arc::new(EngineStatus::default());
         let thread_status = Arc::clone(&status);
+        // The engine thread announces its own exit on this channel: `stop`
+        // waits on it with a timeout instead of joining blindly (see
+        // `ENGINE_STOP_TIMEOUT`).
+        let (done_tx, done_rx) = mpsc::channel::<()>();
 
         let handle = thread::Builder::new()
             .name("holaf-ui-engine".to_string())
@@ -379,6 +399,8 @@ impl EngineBridge {
                     }
                 }
                 thread_status.set_connected(false);
+                // Last statement: `stop` joins only after hearing this.
+                let _ = done_tx.send(());
             })
             .expect("the engine thread must start");
 
@@ -386,6 +408,7 @@ impl EngineBridge {
             commands: command_tx,
             events: event_rx,
             handle: Some(handle),
+            done: Some(done_rx),
             levels,
             meters: None,
             captures: None,
@@ -439,16 +462,40 @@ impl EngineBridge {
         self.status.connected()
     }
 
-    /// Stop the engine thread and wait for it (bounded by the engine's own
-    /// shutdown path — a blocked daemon call is the only way this can hang).
+    /// Stop the engine thread and wait for it **for at most
+    /// [`ENGINE_STOP_TIMEOUT`]**.
+    ///
+    /// A thread that does not leave in that budget is detached (its
+    /// `JoinHandle` is dropped) rather than joined: the process is on its way
+    /// out, and a blocked backend must not hold the machine's shutdown.  The
+    /// children it owns are covered twice — the teardown it never ran is
+    /// skipped, but `pw-cat` and `holafd --fx-host` die with us anyway
+    /// (`holaf_pw::sys::die_with_parent`).
     pub fn shutdown(mut self) {
         self.stop();
     }
 
     fn stop(&mut self) {
+        let started = std::time::Instant::now();
         let _ = self.commands.send(EngineCommand::Shutdown);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        let stopped = match self.done.take() {
+            // `Ok` means the thread reached its last statement: the join below
+            // cannot block.
+            Some(done) => done.recv_timeout(ENGINE_STOP_TIMEOUT).is_ok(),
+            None => true,
+        };
+        if stopped {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            log::debug!("engine: thread stopped in {} ms", started.elapsed().as_millis());
+        } else {
+            log::warn!(
+                "engine: thread did not stop in {} ms - detaching it",
+                ENGINE_STOP_TIMEOUT.as_millis()
+            );
+            // Dropping the handle detaches: no join, the process may exit.
+            self.handle.take();
         }
         self.status.set_connected(false);
     }
@@ -631,6 +678,9 @@ mod pw {
             let thread_levels = Arc::clone(&levels);
             let board = MeterBoard::new();
             let thread_board = board.clone();
+            // See `spawn_with`: the thread announces its own exit so `stop` can
+            // wait for it with a timeout.
+            let (done_tx, done_rx) = mpsc::channel::<()>();
             // The capture status registry crosses the seam on purpose: the
             // engine thread writes it (one entry per `pw-cat` child), the UI
             // thread reads it when the diagnostic report is built.
@@ -780,6 +830,8 @@ mod pw {
                     }
                     thread_status.set_connected(false);
                     log::info!("engine: stopped");
+                    // Last statement: `stop` joins only after hearing this.
+                    let _ = done_tx.send(());
                 })
                 .expect("the engine thread must start");
 
@@ -787,6 +839,7 @@ mod pw {
                 commands: command_tx,
                 events: event_rx,
                 handle: Some(handle),
+                done: Some(done_rx),
                 levels,
                 meters: Some(board),
                 captures: Some(captures),
@@ -1265,5 +1318,52 @@ mod tests {
         let status = Arc::clone(bridge.status());
         bridge.shutdown();
         assert!(!status.connected());
+    }
+
+    /// A backend that **never answers** `Shutdown` must not hold the app's exit:
+    /// `AppState::shutdown` ends in `EngineBridge::shutdown`, which used to end in
+    /// a bare `handle.join()` — half a minute of a machine waiting to go down on
+    /// the 30 s sleep below.
+    #[test]
+    fn shutdown_is_bounded() {
+        let bridge = EngineBridge::spawn_with(|command, _levels| match command {
+            EngineCommand::Shutdown => {
+                // A wedged backend: no reply, no exit.
+                std::thread::sleep(Duration::from_secs(30));
+                Ok("shutdown".to_string())
+            }
+            _ => Ok("ok".to_string()),
+        });
+        let started = std::time::Instant::now();
+        bridge.shutdown();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown waited {} ms (budget {:?})",
+            elapsed.as_millis(),
+            ENGINE_STOP_TIMEOUT
+        );
+    }
+
+    /// The other half of the contract: a backend that *does* stop is really
+    /// waited for, so the detach above never turns a clean exit into a race.
+    #[test]
+    fn a_cooperative_engine_is_joined() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let thread_stopped = Arc::clone(&stopped);
+        let bridge = EngineBridge::spawn_with(move |command, _levels| {
+            if matches!(command, EngineCommand::Shutdown) {
+                std::thread::sleep(Duration::from_millis(50));
+                thread_stopped.store(true, Ordering::SeqCst);
+            }
+            Ok("ok".to_string())
+        });
+        let started = std::time::Instant::now();
+        bridge.shutdown();
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "the engine thread finished before shutdown returned"
+        );
+        assert!(started.elapsed() < ENGINE_STOP_TIMEOUT);
     }
 }

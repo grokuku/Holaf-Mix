@@ -158,6 +158,32 @@ pub fn close_action_with(
     }
 }
 
+/// [`close_action_with`] for a close request that may come from the **session**
+/// rather than from a click on the X button.
+///
+/// `session_ending` is what [`crate::session::close_without_gesture`] answers:
+/// logind told us a shutdown is in progress, or nobody touched this window for
+/// [`crate::session::USER_IDLE_WINDOW`].  A session close **always quits**, even
+/// with a tray icon and `tray_hide_on_close` on: the compositor sends the very
+/// same `xdg_toplevel.close` as the X button, and hiding then leaves the session
+/// (and the machine) waiting for its timeout before the process is killed — the
+/// *« Holaf-Mix bloque l'extinction »* report.
+///
+/// The wanted behaviour is untouched: a click on the X is a gesture from *now*
+/// (`session_ending == false`), so it still hides to the tray.
+pub fn close_action_for(
+    explicit_quit: bool,
+    session_ending: bool,
+    tray_available: bool,
+    hide_on_close: bool,
+) -> CloseAction {
+    if explicit_quit || session_ending {
+        CloseAction::Quit
+    } else {
+        close_action(tray_available, hide_on_close)
+    }
+}
+
 /// One thing the tray can ask the app to do.  The UI shell turns each into the
 /// matching [`crate::app::AppState`] call / viewport command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -722,6 +748,31 @@ mod tests {
         // No tray: both quit.
         assert_eq!(close_action_with(false, false, true), CloseAction::Quit);
         assert_eq!(close_action_with(true, false, true), CloseAction::Quit);
+    }
+
+    /// A close request that comes from the **session** (logout, shutdown) quits
+    /// even with a tray and the hide-on-close preference on — the compositor
+    /// sends the same `xdg_toplevel.close` as the X button, and hiding at logout
+    /// is what makes the machine wait for its timeout before killing the app.
+    ///
+    /// The symmetric case is the user's wanted behaviour: a click on the X is a
+    /// gesture from *now* (`session_ending == false`), so the window still goes
+    /// to the tray.
+    #[test]
+    fn a_session_close_quits_even_when_closing_hides() {
+        // A tray is there and the preference says "hide on close"…
+        assert_eq!(close_action(true, true), CloseAction::Hide);
+        // …session ending ⇒ quit, preference or not.
+        assert_eq!(close_action_for(false, true, true, true), CloseAction::Quit);
+        assert_eq!(close_action_for(false, true, true, false), CloseAction::Quit);
+        assert_eq!(close_action_for(false, true, false, true), CloseAction::Quit);
+        // …user click (no session end) ⇒ the wanted hide.
+        assert_eq!(close_action_for(false, false, true, true), CloseAction::Hide);
+        // …user click with the preference off, or with no tray ⇒ quit, as before.
+        assert_eq!(close_action_for(false, false, true, false), CloseAction::Quit);
+        assert_eq!(close_action_for(false, false, false, true), CloseAction::Quit);
+        // An explicit quit remains an explicit quit.
+        assert_eq!(close_action_for(true, false, true, true), CloseAction::Quit);
     }
 
     #[test]

@@ -2526,9 +2526,24 @@ impl AppState {
     /// (`on_exit` → [`Self::shutdown`]), `Hide` cancels it and hides the window.
     /// `explicit_quit` is the tray's `Quit` entry: it always quits, whatever the
     /// hide preference says (that is the difference between "close" and "quit").
+    ///
+    /// A shutdown/logout the session told us about ([`crate::session`]) counts as
+    /// an explicit quit: the compositor's `xdg_toplevel.close` is indistinguishable
+    /// from the X button, and hiding then holds the machine's shutdown.
     pub fn close_action(&self, explicit_quit: bool) -> crate::tray::CloseAction {
-        crate::tray::close_action_with(
+        self.close_action_with_session(explicit_quit, crate::session::system_shutdown())
+    }
+
+    /// [`Self::close_action`] with the session verdict passed in (pure, hence
+    /// testable without touching the process-wide flag).
+    pub fn close_action_with_session(
+        &self,
+        explicit_quit: bool,
+        session_ending: bool,
+    ) -> crate::tray::CloseAction {
+        crate::tray::close_action_for(
             explicit_quit,
+            session_ending,
             crate::tray::available(),
             self.tray_hide_on_close,
         )
@@ -2539,7 +2554,17 @@ impl AppState {
     /// Mirrors `make_shutdown_all` on the Python side: the worker gets one
     /// `Shutdown`, is joined, and no PipeWire object/child survives (the
     /// bridge's own `Drop` is the second net).
+    ///
+    /// **Bounded**: every wait inside has its own timeout (the engine thread
+    /// join 1.5 s, the PipeWire worker 1 s, the FX host 0.8 s, the capture
+    /// children `kill` + `wait`), because this runs on the session's way out —
+    /// a logout/shutdown sends `SIGTERM` and holds the machine until this
+    /// returns.  The total is logged so the budget can be checked against a real
+    /// stop instead of being assumed.
     pub fn shutdown(&mut self) {
+        let started = std::time::Instant::now();
+        // 1. Config first: whatever happens to the engine, the user's mixer must
+        //    be on disk before anything can block.
         self.save_now();
         self.volumes.clear();
         self.fx_pending.clear();
@@ -2552,6 +2577,10 @@ impl AppState {
             bridge.shutdown();
         }
         self.engine = EngineState::None;
+        log::info!(
+            "engine: shutdown complete in {} ms",
+            started.elapsed().as_millis()
+        );
     }
 
     /// Does the UI run without a live engine (banner + ignored audio actions)?
@@ -2989,6 +3018,57 @@ mod tests {
         raw["ui_rust"] = serde_json::json!({"tray_hide_on_close": false});
         std::fs::write(&path, raw.to_string()).unwrap();
         assert!(!AppState::from_config(&path).tray_hide_on_close);
+    }
+
+    /// A close request that the **session** sent (logout, shutdown) quits even
+    /// with `tray_hide_on_close` on; the very same request from a click on the X
+    /// still hides to the tray.
+    ///
+    /// The two calls are indistinguishable on the wire (`xdg_toplevel.close`),
+    /// which is the bug: at shutdown the app answered "cached dans le tray" and
+    /// the machine waited for its timeout before killing it.
+    #[test]
+    fn system_close_quits() {
+        let mut s = AppState::from_config(scratch_config("system-close"));
+        assert!(s.tray_hide_on_close, "hide-on-close is the default");
+        let tray = crate::tray::available();
+        // 1. The user's wanted behaviour: a click on the X is a gesture from now,
+        //    so `session_ending` is false and a tray keeps the app alive.
+        assert_eq!(
+            s.close_action_with_session(false, false),
+            crate::tray::close_action_with(false, tray, true)
+        );
+        assert_eq!(
+            crate::tray::close_action_for(false, false, true, s.tray_hide_on_close),
+            crate::tray::CloseAction::Hide
+        );
+        // 2. The session is ending (logind said so, or nobody touched the window
+        //    for 5 s): quit, tray or not, preference or not.
+        assert_eq!(
+            s.close_action_with_session(false, true),
+            crate::tray::CloseAction::Quit
+        );
+        assert_eq!(
+            crate::tray::close_action_for(false, true, true, s.tray_hide_on_close),
+            crate::tray::CloseAction::Quit
+        );
+        s.tray_hide_on_close = false;
+        assert_eq!(
+            s.close_action_with_session(false, true),
+            crate::tray::CloseAction::Quit
+        );
+        // 3. `close_action` (what the shell calls) folds in the process-wide
+        //    session flag, which is `false` unless logind or the shell set it.
+        assert_eq!(s.close_action(true), crate::tray::CloseAction::Quit);
+        assert_eq!(
+            s.close_action(false),
+            crate::tray::close_action_for(
+                false,
+                crate::session::system_shutdown(),
+                tray,
+                s.tray_hide_on_close
+            )
+        );
     }
 
     #[test]

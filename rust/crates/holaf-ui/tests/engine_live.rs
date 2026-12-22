@@ -874,3 +874,211 @@ fn the_vu_bar_is_post_fader_and_not_pinned_by_a_normal_level() {
     let _ = playback.wait();
     state.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// The way out: `SIGTERM` must leave the machine nothing to wait for
+// ---------------------------------------------------------------------------
+
+/// Read `/proc/<pid>/stat` and return the process state letter (`R`, `S`, `Z`…).
+fn proc_state(pid: u32) -> Option<char> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state …`: `comm` may hold spaces and parentheses, so split on
+    // the **last** `)`.
+    text.rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next())
+}
+
+/// Is `pid` a **live** process?  A zombie (killed, not reaped by an init that
+/// does not exist in a container) is not alive — `/proc/<pid>` alone would
+/// confuse the two.
+fn process_alive(pid: u32) -> bool {
+    matches!(proc_state(pid), Some(state) if state != 'Z')
+}
+
+/// The command line of `pid` (`/proc/<pid>/cmdline`, NUL-separated), or `""`.
+fn cmdline_of(pid: u32) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .replace('\0', " ")
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// Every live child of `pid`: the app's `pw-cat` meters and its `holafd
+/// --fx-host`.  Read before the app leaves — afterwards they are reparented and
+/// nothing tells them apart from the rest of the machine.
+fn children_of(pid: u32) -> Vec<u32> {
+    let mut children = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return children;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(candidate) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{candidate}/stat")) else {
+            continue;
+        };
+        // Fields after `comm`: state is the 1st, ppid the 2nd.
+        let Some((_, rest)) = text.rsplit_once(')') else {
+            continue;
+        };
+        let ppid = rest
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse::<u32>().ok());
+        if ppid == Some(pid) && process_alive(candidate) {
+            children.push(candidate);
+        }
+    }
+    children
+}
+
+/// **`SIGTERM` on the real binary**: the app must leave in under two seconds,
+/// through the ordinary teardown (`AppState::shutdown`), with **no child left
+/// behind**.
+///
+/// This is the user report: *« quand j'éteins mon ordi, Holaf-Mix ne se coupe pas
+/// et bloque l'extinction »*.  Measured before the fix on this bench: exit code
+/// 143 in 23 ms with **no** `engine: shutting down` line (so `shutdown()` never
+/// ran) and 2 `pw-cat` + 2 `holafd --fx-host` still alive afterwards.
+///
+/// The window needs a compositor, so the test **skips** (loudly) where there is
+/// no `WAYLAND_DISPLAY` — a CI runner has none.
+#[test]
+fn no_pw_cat_after_quit() {
+    let _guard = live_lock();
+    let _ = env_logger::try_init();
+    if !live_allowed() {
+        eprintln!(
+            "SKIP engine_live: no headless PipeWire configured \
+             (run: eval \"$(./scripts/start-pipewire-headless.sh --export)\")"
+        );
+        return;
+    }
+    fresh_sandbox_daemon();
+    if !sandbox_daemon_answers("no_pw_cat_after_quit") {
+        return;
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        eprintln!(
+            "SKIP no_pw_cat_after_quit: no WAYLAND_DISPLAY — the app opens a window, \
+             it cannot start its engine without a compositor"
+        );
+        return;
+    }
+
+    let dir = scratch("quit");
+    let config_path = dir.join("config.json");
+    std::fs::write(&config_path, TEST_CONFIG).unwrap();
+    let log_path = dir.join("ui.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut ui = Command::new(env!("CARGO_BIN_EXE_holaf-ui"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .expect("spawn holaf-ui");
+    let ui_pid = ui.id();
+
+    // Wait for a meter child: that is what a logout used to leave behind.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut children = Vec::new();
+    let mut pw_cats = Vec::new();
+    while Instant::now() < deadline {
+        children = children_of(ui_pid);
+        pw_cats = children
+            .iter()
+            .copied()
+            .filter(|pid| cmdline_of(*pid).contains("pw-cat"))
+            .collect();
+        if !pw_cats.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let children_log = || {
+        children
+            .iter()
+            .map(|pid| format!("{pid}: {}", cmdline_of(*pid)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    assert!(
+        !pw_cats.is_empty(),
+        "no pw-cat child appeared in 30 s (children: {}) — log:\n{}",
+        children_log(),
+        std::fs::read_to_string(&log_path).unwrap_or_default()
+    );
+    let fx_hosts: Vec<u32> = children
+        .iter()
+        .copied()
+        .filter(|pid| cmdline_of(*pid).contains("fx-host"))
+        .collect();
+
+    // `kill -TERM`: what a logout and `systemctl --user stop` send.
+    let started = Instant::now();
+    let raised = Command::new("kill")
+        .args(["-TERM", &ui_pid.to_string()])
+        .status()
+        .expect("kill -TERM");
+    assert!(raised.success(), "kill -TERM {ui_pid} failed");
+
+    let waited = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match ui.try_wait().expect("try_wait") {
+            Some(status) => break status,
+            None if Instant::now() < waited => std::thread::sleep(Duration::from_millis(20)),
+            None => {
+                let _ = ui.kill();
+                let _ = ui.wait();
+                panic!(
+                    "holaf-ui ignored SIGTERM for 10 s — this is the shutdown block\n{}",
+                    std::fs::read_to_string(&log_path).unwrap_or_default()
+                );
+            }
+        }
+    };
+    let elapsed = started.elapsed();
+    let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "leaving took {} ms after SIGTERM (budget 2 s) — log:\n{text}",
+        elapsed.as_millis()
+    );
+    assert!(
+        status.success(),
+        "SIGTERM must end in a clean exit, got {status:?} — log:\n{text}"
+    );
+    assert!(
+        text.contains("engine: shutting down"),
+        "AppState::shutdown never ran — log:\n{text}"
+    );
+    assert!(
+        text.contains("shutdown complete in"),
+        "the bounded shutdown never measured itself — log:\n{text}"
+    );
+
+    // Nothing the app owned may still be running (a zombie is fine: no init
+    // reaps in a container).
+    for pid in pw_cats.iter().chain(fx_hosts.iter()) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while process_alive(*pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !process_alive(*pid),
+            "{pid} ({}) survived the app's SIGTERM — an orphan",
+            cmdline_of(*pid)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

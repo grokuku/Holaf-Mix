@@ -136,6 +136,18 @@ serde_json = { workspace = true }
 indexmap = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
+# `SIGTERM`/`SIGINT`/`SIGHUP` → the same clean exit the tray's Quit entry runs
+# (`crate::signals`).  Without a handler the default disposition kills the
+# process on the spot: no `on_exit`, no `AppState::shutdown`, meter `pw-cat`
+# children and the FX host left behind and the config never flushed.
+#
+# `default-features = false` drops `channel`/`iterator`… but the iterator *is*
+# what makes the handler a thread we can also log from, so only `iterator` is
+# asked for (it implies `channel`, no extra dependency).
+#
+# Always compiled: a build without any other feature still has to leave
+# cleanly.  `signal-hook` is what `holafd` already uses for its own handlers.
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 holaf-core = { path = "../holaf-core" }
 holaf-pw = { path = "../holaf-pw", optional = true }
 midir = { version = "0.11", optional = true }

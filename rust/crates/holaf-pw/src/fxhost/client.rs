@@ -37,7 +37,12 @@ use super::proto::{parse_reply, FxCommand, FxReply, FxRequest};
 pub const HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a `stop` may take before the child is killed outright.
-const HOST_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+///
+/// The **whole** budget — the `stop` request *and* the wait for the process to
+/// go — because this is on the app's exit path: a host that ignores its command
+/// pipe and its EOF must not add seconds to a session shutdown.  A host that
+/// needs longer is killed, and the PipeWire objects it hosted die with it.
+const HOST_STOP_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// How long the child gets to answer the startup `ping`.
 ///
@@ -165,6 +170,10 @@ impl FxHostClient {
             // Keep the host's log lines in the daemon's log stream: a host that
             // crashes must be diagnosable without hunting for a file.
             .stderr(Stdio::inherit());
+        // The host must not outlive us: a `SIGKILL` (OOM, `kill -9`) runs no
+        // teardown at all, and a leftover `holafd --fx-host` keeps its
+        // filter-chains — and so the machine's shutdown — alive.
+        crate::sys::die_with_parent(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| {
             BackendError::internal(
                 "spawn the FX host",
@@ -370,14 +379,17 @@ impl FxHostClient {
         Ok(Value::Object(reply.data))
     }
 
-    /// Ask the host to exit, then reap it.  Best effort: a wedged host is
-    /// killed, a dead one is ignored.
+    /// Ask the host to exit, then reap it.  Best effort and **bounded by
+    /// `HOST_STOP_TIMEOUT` for the whole call**: a wedged host is killed, a
+    /// dead one is ignored.
     pub fn shutdown(mut self) {
+        let deadline = Instant::now() + HOST_STOP_TIMEOUT;
         if self.stdin.is_some() {
-            let _ = self.request(FxCommand::Stop);
+            // Half the budget for the courtesy `stop` exchange; a host that
+            // does not answer it is not going to answer the EOF either.
+            let _ = self.request_with_timeout(FxCommand::Stop, HOST_STOP_TIMEOUT / 2);
         }
         self.stdin = None; // close the pipe → EOF → the host leaves its loop
-        let deadline = Instant::now() + HOST_STOP_TIMEOUT;
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => break,
@@ -549,5 +561,54 @@ mod tests {
             "pid {pid} is still around after shutdown"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A host that **ignores its command pipe and its EOF** must not hold the
+    /// app's exit: `shutdown` is bounded by [`HOST_STOP_TIMEOUT`] (800 ms) and
+    /// kills what is left.  This is the wedge that used to stretch a session
+    /// shutdown by seconds per FX host (it waited 3 s after a 10 s `stop`
+    /// request that never answered).
+    #[test]
+    fn fx_host_stop_is_bounded() {
+        let dir = tmpdir("wedged");
+        let script = dir.join("deaf-host.sh");
+        // Ignores stdin entirely (`sleep` never reads it) and outlives the test.
+        // `exec` so the shell *becomes* the sleeper: killing our child then leaves
+        // nothing behind (a plain `sleep 60` would be a grandchild of the shell).
+        fs::write(&script, "exec sleep 60\n").expect("write");
+        let mut client = FxHostClient::spawn_with(Path::new("/bin/sh"), &[script.to_str().unwrap()])
+            .expect("spawn");
+        let pid = client.pid();
+        assert!(client.is_alive(), "the wedged host started");
+
+        let started = Instant::now();
+        client.shutdown();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shutdown took {} ms (budget {HOST_STOP_TIMEOUT:?})",
+            elapsed.as_millis()
+        );
+        // …and the child is really gone, not merely abandoned.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !client_gone(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client_gone(pid), "pid {pid} survived the bounded shutdown");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Has the process `pid` gone (exited *and* reaped, or a zombie that init
+    /// has not collected yet)?  `/proc/<pid>` alone cannot tell a zombie from a
+    /// live process.
+    fn client_gone(pid: u32) -> bool {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(text) => text
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next())
+                .map(|state| state == 'Z')
+                .unwrap_or(true),
+            Err(_) => true,
+        }
     }
 }
