@@ -186,6 +186,12 @@ fn fader_inner(
         }
     }
     let value = volume.clamp(0.0, 1.0);
+    // Publish the fader as a `Slider` with its 0..=1 value — **after** the
+    // interaction above, so a scripted drag is reported in the same pass (the
+    // `--tree` dump is then the truth of what was rendered).  The label is a
+    // plain "Fader" here because `fader_with_vu`'s `id_salt` is a hash, not a
+    // name; `views::strip` re-labels the response with the strip's own label.
+    response.widget_info(|| egui::WidgetInfo::slider(true, value as f64, "Fader"));
 
     let painter = ui.painter().with_clip_rect(rect);
     // Top → bottom: red at the top, green at the bottom (Qt's

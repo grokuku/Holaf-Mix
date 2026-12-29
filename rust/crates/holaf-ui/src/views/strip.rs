@@ -191,6 +191,12 @@ pub fn strip_ui(
         child.scope_id().with(("delete", strip.uid.as_str())),
         Sense::click(),
     );
+    // Name the two header hit areas for `--tree`: they are painted, not
+    // `egui::Label`/`Button`, so without this they would be anonymous rectangles.
+    delete_response.widget_info(|| {
+        let label = format!("Delete {}", strip.label);
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, child.is_enabled(), label)
+    });
     let delete_color = if delete_response.hovered() {
         theme.colors.delete_hover
     } else {
@@ -216,6 +222,13 @@ pub fn strip_ui(
         child.scope_id().with(("label", strip.uid.as_str())),
         Sense::click(),
     );
+    label_response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Button,
+            child.is_enabled(),
+            strip.label.clone(),
+        )
+    });
     if label_response.double_clicked() {
         actions.push(UiAction::BeginRename {
             uid: strip.uid.clone(),
@@ -308,6 +321,15 @@ pub fn strip_ui(
             child.scope_id().with(("default", strip.uid.as_str())),
             Sense::click(),
         );
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(
+                egui::accesskit::Role::CheckBox,
+                child.is_enabled(),
+                format!("Default Sink {}", strip.label),
+            );
+            info.selected = Some(strip.is_default);
+            info
+        });
         let box_rect = Rect::from_center_size(
             egui::pos2(check_rect.left() + 5.0, check_rect.center().y),
             Vec2::splat(10.0),
@@ -506,6 +528,16 @@ pub fn strip_ui(
         &fader_style,
         fader_h,
     );
+    // `fader_with_vu` publishes a generic "Fader" label (its salt is a hash);
+    // give the node the strip's own name so the `--tree` dump says whose fader
+    // a moved value belongs to.
+    fader.response.widget_info(|| {
+        egui::WidgetInfo::slider(
+            child.is_enabled(),
+            volume.clamp(0.0, 1.0) as f64,
+            strip.label.clone(),
+        )
+    });
     if fader.changed {
         actions.push(UiAction::Volume {
             uid: strip.uid.clone(),

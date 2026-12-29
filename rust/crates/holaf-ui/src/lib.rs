@@ -28,6 +28,7 @@
 //! | [`fx_ui`]     | FX control-port ranges/order (the Qt keyword table)          |
 //! | [`coalesce`]  | the 25 Hz fader throttle                                     |
 //! | [`raster`]    | software rasteriser used by the headless PNG snapshot        |
+//! | [`tree`]      | the `--tree` element dump and the `--script` input player    |
 //!
 //! The app itself starts from the user's `config.json`
 //! ([`app::AppState::from_config`]).  `AppState::demo()` builds the same seven
@@ -59,6 +60,7 @@ pub mod session;
 pub mod signals;
 pub mod theme;
 pub mod tray;
+pub mod tree;
 pub mod views;
 pub mod widgets;
 

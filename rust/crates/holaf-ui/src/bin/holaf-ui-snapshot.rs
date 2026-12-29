@@ -13,6 +13,8 @@
 //! cargo run -p holaf-ui --bin holaf-ui-snapshot -- --out /tmp/holaf-ui.png
 //! cargo run -p holaf-ui --bin holaf-ui-snapshot -- --scale 3 --time 2.0
 //! cargo run -p holaf-ui --bin holaf-ui-snapshot -- --config config.json
+//! cargo run -p holaf-ui --bin holaf-ui-snapshot -- --tree /tmp/tree.json
+//! cargo run -p holaf-ui --bin holaf-ui-snapshot -- --script /tmp/script.json
 //! ```
 //!
 //! `--config` renders the **real** strips of that `config.json` (migrations
@@ -21,6 +23,11 @@
 //! no engine is attached.  The capture is strictly read-only: the config store is
 //! detached (`state.config = None`), so a snapshot can never rewrite the file it
 //! renders.
+//!
+//! Two inspection flags complement the picture (see [`holaf_ui::tree`]):
+//! `--tree FILE.json` dumps the element tree (ids, rects, labels, state) of the
+//! captured pass, and `--script FILE.json` replays synthetic input (click, drag,
+//! wheel, key) frame by frame before the capture.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -86,6 +93,18 @@ fn capture_rects(
     (canvas, window)
 }
 
+/// Write `text` to `path`, creating its parent directory when needed.
+///
+/// Shared by `--tree` (JSON) and the PNG writer's directory creation: a capture
+/// to `/tmp/nope/ui.png` must not fail on a missing directory, and neither must
+/// `/tmp/nope/tree.json`.
+fn write_output(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, text)
+}
+
 struct Args {
     out: PathBuf,
     width: Option<f32>,
@@ -108,6 +127,13 @@ struct Args {
     /// `pw-cat`, so without this the section can only say “no capture is
     /// running” — and the whole point of the section is the *broken* cases.
     captures: Option<String>,
+    /// `--tree FILE.json`: write the element tree (ids, rects, labels, state)
+    /// of the captured frame instead of — or as well as — the PNG.  See
+    /// `holaf_ui::tree`.
+    tree: Option<PathBuf>,
+    /// `--script FILE.json`: replay synthetic input (click/drag/wheel/key)
+    /// frame by frame before the capture.  See `holaf_ui::tree::Script`.
+    script: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -123,6 +149,8 @@ fn parse_args() -> Result<Args, String> {
         dialog_tab: None,
         devices: None,
         captures: None,
+        tree: None,
+        script: None,
     };
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
@@ -145,6 +173,8 @@ fn parse_args() -> Result<Args, String> {
             "--dialog" => args.dialog = Some(value()?),
             "--dialog-tab" => args.dialog_tab = Some(value()?),
             "--captures" => args.captures = Some(value()?),
+            "--tree" => args.tree = Some(PathBuf::from(value()?)),
+            "--script" => args.script = Some(PathBuf::from(value()?)),
             "--devices" => {
                 args.devices = Some(
                     value()?
@@ -160,7 +190,8 @@ fn parse_args() -> Result<Args, String> {
                      [--config CONFIG.json] [--dialog diagnostics|apps|fx|device|add|delete|\
                      menu|midi-port|midi-port-none|midi-learn|midi-menu] \
                      [--dialog-tab summary|engine|graph|system|journal] \
-                     [--devices N] [--captures dead|misread|live]"
+                     [--devices N] [--captures dead|misread|live] \
+                     [--tree FILE.json] [--script FILE.json]"
                         .to_string(),
                 )
             }
@@ -269,6 +300,42 @@ fn main() -> ExitCode {
     // Flat, dark defaults: `holaf_ui::render` paints every pixel it cares about,
     // so the style only affects the rename dialog (not shown in a snapshot).
     ctx.set_visuals(egui::Visuals::dark());
+    // `--tree` reads the AccessKit tree (`holaf_ui::tree::collect`): egui only
+    // builds it when AccessKit is enabled, and enabling it costs the plain
+    // capture path nothing (it is off unless asked).
+    if args.tree.is_some() {
+        ctx.enable_accesskit();
+    }
+
+    // `--script`: parse *before* rendering, so an invalid script fails before a
+    // single frame is drawn (an empty PNG would look like a passing run).
+    let script = match &args.script {
+        Some(path) => {
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(err) => {
+                    eprintln!("cannot read script {}: {err}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            match holaf_ui::tree::Script::parse(&text, window) {
+                Ok(script) => {
+                    log::info!(
+                        "snapshot: script {} has {} action(s), {} frame(s)",
+                        path.display(),
+                        script.actions.len(),
+                        script.frame_count()
+                    );
+                    Some(script)
+                }
+                Err(message) => {
+                    eprintln!("invalid script {}: {message}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        None => None,
+    };
 
     let background = state.theme.theme.backgrounds.window;
     // Outside the window — only ever visible when `--width` asks for a canvas
@@ -300,10 +367,87 @@ fn main() -> ExitCode {
             holaf_ui::render(&mut state, ui);
         });
     }
-    let fb = render_frame_in_canvas(&ctx, canvas, window, args.time, args.scale, clear, |ui| {
-        holaf_ui::render(&mut state, ui);
-    });
-    let fb: Framebuffer = fb.downsample(args.scale);
+
+    // `--script`: one egui frame per synthetic input step, *before* the capture.
+    // The frames run at the same `--scale` the capture uses, so the layout the
+    // script hits is the layout that gets painted (a scripted click must land on
+    // the widget the PNG shows).  Their framebuffers are thrown away.
+    //
+    // egui's `emath::History` panics if time goes backwards, so the script
+    // advances the clock and the capture below uses the time it reached.
+    let mut capture_time = args.time;
+    if let Some(script) = &script {
+        let mut time = args.time;
+        for action in &script.actions {
+            for events in action.events() {
+                time += 1.0 / 60.0;
+                let _ = holaf_ui::raster::render_frame_in_canvas_with_events(
+                    &ctx, canvas, window, time, args.scale, clear, events, |ui| {
+                        holaf_ui::render(&mut state, ui);
+                    },
+                );
+            }
+        }
+        // Egui's interaction layer reads the *previous* frame's widget rects and
+        // pointer state, so the frame that first *sees* the script's last event
+        // is the one after it.  One empty settle pass makes the capture and the
+        // tree agree with what the script did.
+        time += 1.0 / 60.0;
+        let _ = holaf_ui::raster::render_frame_in_canvas_with_events(
+            &ctx,
+            canvas,
+            window,
+            time,
+            args.scale,
+            clear,
+            Vec::new(),
+            |ui| {
+                holaf_ui::render(&mut state, ui);
+            },
+        );
+        log::info!("snapshot: script played, settling at t={time:.3}");
+        capture_time = time;
+    }
+
+    let frame = holaf_ui::raster::render_frame_in_canvas_with_events(
+        &ctx,
+        canvas,
+        window,
+        capture_time,
+        args.scale,
+        clear,
+        Vec::new(),
+        |ui| {
+            holaf_ui::render(&mut state, ui);
+        },
+    );
+    // `--tree`: dump the element tree of the very pass that was just painted.
+    if let Some(path) = &args.tree {
+        let tree = match holaf_ui::tree::collect(&ctx, frame.accesskit.as_ref(), window) {
+            Some(tree) => tree,
+            None => {
+                eprintln!("--tree: egui produced no AccessKit tree");
+                return ExitCode::FAILURE;
+            }
+        };
+        let text = match serde_json::to_string_pretty(&tree.to_json()) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("cannot serialise the tree: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = write_output(path, &text) {
+            eprintln!("cannot write {}: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "wrote {} ({} element(s))",
+            path.display(),
+            tree.elements.len()
+        );
+    }
+    let fb: Framebuffer = frame.framebuffer.downsample(args.scale);
 
     if let Err(err) = std::fs::create_dir_all(
         args.out

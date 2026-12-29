@@ -384,8 +384,50 @@ pub fn render_frame_in_canvas(
     time: f64,
     supersample: usize,
     background: Color32,
-    mut ui_fn: impl FnMut(&mut egui::Ui),
+    ui_fn: impl FnMut(&mut egui::Ui),
 ) -> Framebuffer {
+    render_frame_in_canvas_with_events(
+        ctx,
+        canvas_points,
+        window,
+        time,
+        supersample,
+        background,
+        Vec::new(),
+        ui_fn,
+    )
+    .framebuffer
+}
+
+/// What one headless pass produced: the picture, and the AccessKit tree the
+/// `--tree` dump reads ([`crate::tree::collect`]).
+///
+/// `accesskit` is only `Some` when the caller enabled AccessKit on `ctx`
+/// (`Context::enable_accesskit()`); the plain capture path leaves it off and
+/// pays nothing for it.
+pub struct FrameOutput {
+    pub framebuffer: Framebuffer,
+    pub accesskit: Option<egui::accesskit::TreeUpdate>,
+}
+
+/// [`render_frame_in_canvas`] with **synthetic input events** and the AccessKit
+/// tree reported.
+///
+/// `events` is what egui sees this pass (a `--script` step: a pointer press, a
+/// move, a key).  The UI function runs exactly as it does for a capture, so a
+/// script exercises the production interaction path — the same `Response`s, the
+/// same `UiAction`s.
+#[allow(clippy::too_many_arguments)]
+pub fn render_frame_in_canvas_with_events(
+    ctx: &egui::Context,
+    canvas_points: egui::Vec2,
+    window: Rect,
+    time: f64,
+    supersample: usize,
+    background: Color32,
+    events: Vec<egui::Event>,
+    mut ui_fn: impl FnMut(&mut egui::Ui),
+) -> FrameOutput {
     let factor = supersample.max(1);
     let pixels_per_point = factor as f32;
 
@@ -405,12 +447,14 @@ pub fn render_frame_in_canvas(
         viewports: std::iter::once((egui::ViewportId::ROOT, viewport_info)).collect(),
         screen_rect: Some(window),
         time: Some(time),
+        events,
         ..Default::default()
     };
     let mut output = ctx.run_ui(raw_input, |ui| ui_fn(ui));
     // No renderer here: the font-atlas deltas must be cleared or
     // `TexturesDelta` panics on drop.
     output.textures_delta.clear();
+    let accesskit = output.platform_output.accesskit_update.take();
     let primitives = ctx.tessellate(std::mem::take(&mut output.shapes), pixels_per_point);
     let textures = Textures::from_context(ctx);
 
@@ -420,7 +464,10 @@ pub fn render_frame_in_canvas(
         background,
     );
     render(&mut fb, &primitives, &textures, pixels_per_point);
-    fb
+    FrameOutput {
+        framebuffer: fb,
+        accesskit,
+    }
 }
 
 #[cfg(test)]

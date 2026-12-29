@@ -365,9 +365,40 @@ impl SampleFormat {
         out.reserve(count);
         match self {
             SampleFormat::F32Le => {
-                for chunk in bytes[..count * 4].as_chunks::<4>().0 {
+                // The live format (`pw-cat` is asked for `f32le`), so this is
+                // the one branch that runs on every block: the samples are
+                // already `f32` in the wire bytes, so copy them in bulk instead
+                // of one `push` per sample (a capacity check and a length bump
+                // per element).  Bit-for-bit the same values: on a little-endian
+                // host the wire bytes *are* the `f32`, and `from_le_bytes` is a
+                // no-op there — the copy is only valid on little-endian, so the
+                // fallback keeps the original loop for big-endian hosts.
+                let body = &bytes[..count * 4];
+                #[cfg(target_endian = "little")]
+                {
+                    // The source is a `&[u8]` (1-byte aligned), so it is read as
+                    // raw bytes and copied — no typed slice is formed over it.
+                    let len = out.len();
+                    // SAFETY: `out.reserve(count)` above guarantees room for
+                    // `count` more `f32`; `body.len() == count * 4 == count *
+                    // size_of::<f32>()`, and the two buffers never overlap
+                    // (`out` is a `Vec` the caller owns, `bytes` a distinct
+                    // slice).  The bytes are `f32`s already: on a little-endian
+                    // host `f32::from_le_bytes(c) == f32::from_ne_bytes(c)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            body.as_ptr(),
+                            out.as_mut_ptr().add(len).cast::<u8>(),
+                            count * 4,
+                        );
+                        out.set_len(len + count);
+                    }
+                }
+                #[cfg(not(target_endian = "little"))]
+                for chunk in body.as_chunks::<4>().0 {
                     out.push(f32::from_le_bytes(*chunk));
                 }
+                let _ = body;
             }
             SampleFormat::S16Le => {
                 const SCALE: f32 = 1.0 / 32_768.0;

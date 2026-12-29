@@ -176,6 +176,13 @@ pub fn button_in(
         egui::Id::unique(salt),
     ));
     let response = ui.interact(rect, id, Sense::click());
+    // Name the widget for accessibility and for the `--tree` snapshot dump
+    // (`holaf_ui::tree`): without a `widget_info` egui only registers an
+    // anonymous `Unknown` node and the JSON would show a rectangle no reader
+    // could identify.
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), text)
+    });
     let painter = ui.painter().with_clip_rect(rect);
     let hovered = response.hovered();
     // An explicit `:hover` rule wins; otherwise lighten the background just
@@ -435,6 +442,11 @@ pub fn round_add_button(ui: &mut Ui, salt: impl Hash + std::fmt::Debug, theme: &
     let id = egui::Id::unique(("holaf-add", egui::Id::unique(salt)));
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let response = ui.interact(rect, id, Sense::click());
+    // The "+" glyph is painted, not a label widget: give the node a name so the
+    // `--tree` dump reads "Add strip" instead of an anonymous box.
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), "Add strip")
+    });
     let painter = ui.painter().with_clip_rect(rect);
     let hovered = response.hovered();
     let bg = if hovered {
@@ -493,6 +505,11 @@ pub fn combo_display(ui: &mut Ui, text: &str, theme: &Theme) -> Response {
     let id = ui.next_auto_id();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, d.combo_height), Sense::hover());
     let response = ui.interact(rect, id, Sense::click());
+    // The device name is painted by hand; the node carries the full text so the
+    // `--tree` dump (and a screen reader) can tell which combo this is.
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::ComboBox, ui.is_enabled(), text)
+    });
     let painter = ui.painter().with_clip_rect(rect);
     let hovered = response.hovered();
     let bg = if hovered { c.widget_bg } else { c.combo_bg };

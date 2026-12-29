@@ -530,11 +530,118 @@ cargo run -p holaf-ui --bin holaf-ui-snapshot -- --out /tmp/holaf-ui.png
 cargo run -p holaf-ui --bin holaf-ui-snapshot -- --scale 3 --time 2.0
 cargo run -p holaf-ui --bin holaf-ui-snapshot -- --theme /tmp/mon-theme.json
 cargo run -p holaf-ui --bin holaf-ui-snapshot -- --config ../config.json
+# inspection de la mise en page sans image (voir \`--tree\` / \`--script\` ci-dessous)
+cargo run -p holaf-ui --bin holaf-ui-snapshot -- --out /tmp/ui.png \
+    --tree /tmp/tree.json --script /tmp/script.json
 ```
 
 `--config` rend les strips **réelles** de ce fichier ; la capture est en lecture
 seule (le store de config est détaché, aucune écriture débouncée ne peut toucher
 le fichier rendu).
+
+### `--tree` : la mise en page en JSON (sans image)
+
+`--tree FILE.json` écrit, en plus (ou à la place) du PNG, la **liste des
+éléments** que egui a mis en page dans la passe capturée.  Chaque élément porte
+son `id` (`Id::value()` d'egui), son genre, son rectangle en **points** (même
+repère qu'un clic `--script`), son libellé accessible, sa valeur et son état :
+
+```json
+{
+  "window": { "min": [0.0, 0.0], "max": [800.0, 600.0] },
+  "elements": [
+    {
+      "id": 17876738702182193475,
+      "kind": "button",
+      "role": "Button",
+      "rect": { "min": [125.0, 535.0], "max": [170.0, 555.0] },
+      "label": "MONO",
+      "value": null,
+      "enabled": true,
+      "visible": true,
+      "clickable": true,
+      "focusable": true,
+      "focused": false,
+      "parent": 7391347182251770363,
+      "children": []
+    }
+  ]
+}
+```
+
+| champ | sens |
+|---|---|
+| `window` | le rectangle logique de la fenêtre (`--width`/`--height`) |
+| `id` | l'`Id` egui du widget, en décimal (`Id::value()`) |
+| `kind` | `button` · `text` · `slider` · `checkbox` · `combo` · `window` · `group` · `other` (dérivé du rôle AccessKit) |
+| `role` | le rôle AccessKit brut (`Button`, `Slider`, `GenericContainer`, …) |
+| `rect` | `{min:[x,y], max:[x,y]}` en points logiques, ou `null` pour un conteneur |
+| `label` | le libellé accessible (`MONO`, `Mic`, `Delete Casque`, …) ou `null` |
+| `value` | la valeur numérique d'un `slider` (le volume 0–1 du fader), sinon `null` |
+| `enabled` / `visible` / `clickable` / `focusable` / `focused` | l'état du widget dans cette passe |
+| `parent` / `children` | les liens de l'arbre AccessKit (ids) |
+
+**Comment les rectangles sont collectés.** egui 0.37 n'expose publiquement
+*aucune* liste des `WidgetRect` d'une passe (`WidgetRects` est `pub(crate)` dans
+egui, et `Context::interactive_rects_last_pass()` ne rend que des `Rect` nus,
+sans id ni libellé).  Le binaire active donc l'**AccessKit**
+(`Context::enable_accesskit()`) : chaque passe produit un `accesskit::TreeUpdate`
+(livré dans `PlatformOutput::accesskit_update`) où egui inscrit le rôle, les
+`bounds` (le rectangle) et le `label` de chaque widget focusable ; les widgets
+propres au crate (`widgets::buttons`, `widgets::fader`, le combo, le libellé et
+la croix de suppression d'un strip) complètent par `Response::widget_info(...)`.
+
+**Limites, documentées :**
+
+* c'est l'arbre **interactif**, pas une transcription de chaque glyphe : un
+texte peint au `Painter` (`text_centered`, les captions) n'a pas de nœud et
+n'apparaît pas ;
+* un widget clippé (dans une zone de défilement) garde son rectangle complet
+(le `interact_rect` clippé n'est pas publié par AccessKit) ;
+* seul le **dernier** passage d'une frame est rapporté, c'est-à-dire la mise en
+page réellement peinte.
+
+### `--script` : des entrées synthétiques avant la capture
+
+`--script FILE.json` joue une liste d'actions **avant** la capture finale : un
+`ctx.run_ui` par étape, avec les `egui::Event` injectés.  Le format :
+
+```json
+[
+  {"action": "click", "x": 120, "y": 400},
+  {"action": "drag", "from": [120, 400], "to": [120, 250], "steps": 5},
+  {"action": "wheel", "x": 400, "y": 300, "dy": -3},
+  {"action": "key", "key": "Space"}
+]
+```
+
+| action | champs | frames |
+|---|---|---|
+| `click` | `x`, `y` | 3 : déplacement du pointeur, appui, relâché |
+| `drag` | `from:[x,y]`, `to:[x,y]`, `steps` (défaut 4) | `steps` + 3 : déplacement, appui, `steps` mouvements, relâché |
+| `wheel` | `x`, `y`, `dy`, `dx` | 2 : déplacement du pointeur, molette |
+| `key` | `key` (nom egui : `Space`, `Enter`, `Escape`, `Tab`, `A`–`Z`, `0`–`9`, `F1`–`F16`, …) | 2 : appui, relâché |
+
+Chaque action commence par une frame de **simple déplacement** du pointeur :
+egui résout le widget sous le pointeur à partir de la passe *précédente*, donc un
+appui livré dans la même frame que son `PointerMoved` n'atteint rien (même
+comportement qu'un vrai backend, qui sépare le mouvement de l'appui).
+
+Une action invalide est une **erreur fatale** (code de sortie non nul, aucun
+PNG écrit) : action inconnue, nom de clé inconnu, coordonnées hors de la
+fenêtre — le message nomme le coupable (`action #1: unknown action "tap"`,
+`click (9999, 1) is outside the window [0, 0]x[800, 600]`).
+
+Exemple : un glissement du fader `Mic` (rectangle lu dans `--tree`), qui change
+sa valeur dans l'arbre et l'image :
+
+```bash
+cat > /tmp/drag.json <<'EOF'
+[{"action": "drag", "from": [60, 300], "to": [60, 500], "steps": 6}]
+EOF
+cargo run -p holaf-ui --bin holaf-ui-snapshot -- \
+    --out /tmp/ui.png --tree /tmp/tree.json --script /tmp/drag.json
+```
 
 Pièges vérifiés sur egui 0.37 (ils coûtent une heure chacun) :
 
